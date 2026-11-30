@@ -217,6 +217,9 @@ func (repo sqliteProjectRepository) RemoveMember(ctx context.Context, projectID,
 	if _, err := tx.ExecContext(ctx, "UPDATE project_tasks SET assignee_id=NULL,version=version+1,updated_at=CURRENT_TIMESTAMP WHERE project_id=? AND assignee_id=?", projectID, userID); err != nil {
 		return false, err
 	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM notifications WHERE project_id=? AND user_id=?", projectID, userID); err != nil {
+		return false, err
+	}
 	result, err := tx.ExecContext(ctx, "DELETE FROM project_members WHERE project_id=? AND user_id=?", projectID, userID)
 	if err != nil {
 		return false, err

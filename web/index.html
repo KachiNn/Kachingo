@@ -11,7 +11,7 @@
 <body>
 <header class="top">
   <h1>Kachingo</h1>
-  <div id="user-box" hidden><span id="user-name"></span><button id="logout" type="button">退出</button></div>
+  <div id="user-box" hidden><span id="user-name"></span><button id="notifications-open" type="button" aria-haspopup="dialog">通知 <span id="notification-count" class="badge" hidden></span></button><button id="logout" type="button">退出</button></div>
 </header>
 <p id="message" role="status" hidden></p>
 
@@ -74,5 +74,14 @@
     </details>
   </section>
 </div>
+<dialog id="notification-dialog" class="card" aria-labelledby="notification-heading">
+  <div class="notification-heading">
+    <h2 id="notification-heading">通知</h2>
+    <div><button id="notifications-read-all" class="small" type="button">全部标为已读</button><button id="notifications-close" class="link" type="button">关闭</button></div>
+  </div>
+  <ul id="notifications-list" class="plain"></ul>
+  <p id="notifications-empty" class="meta" hidden>暂无通知</p>
+  <button id="notifications-more" class="small" type="button" hidden>加载更早通知</button>
+</dialog>
 </body>
 </html>

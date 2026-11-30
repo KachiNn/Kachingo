@@ -14,9 +14,10 @@ import (
 var upgrader = websocket.Upgrader{}
 
 type wsMessage struct {
-	Type      string          `json:"type"`
-	ProjectID int64           `json:"project_id,omitempty"`
-	Data      json.RawMessage `json:"data,omitempty"`
+	Type        string          `json:"type"`
+	ProjectID   int64           `json:"project_id,omitempty"`
+	Data        json.RawMessage `json:"data,omitempty"`
+	RecipientID int64           `json:"-"`
 }
 
 type wsConnection struct {
@@ -65,6 +66,9 @@ func (h *wsHub) run() {
 		case msg := <-h.broadcast:
 			h.mu.RLock()
 			for conn := range h.connections {
+				if msg.RecipientID != 0 && conn.userID != msg.RecipientID {
+					continue
+				}
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				user, authErr := h.db.UserForSession(ctx, conn.tokenHash, time.Now())
 				_, roleErr := conn.projects.Role(ctx, msg.ProjectID, conn.userID)
@@ -82,6 +86,11 @@ func (h *wsHub) run() {
 			h.mu.RUnlock()
 		}
 	}
+}
+
+func (h *wsHub) NotifyUser(userID int64, msg wsMessage) {
+	msg.RecipientID = userID
+	h.Broadcast(msg)
 }
 
 func (h *wsHub) Broadcast(msg wsMessage) {
@@ -148,13 +157,18 @@ func (c *wsConnection) writePump() {
 
 func (s *v1Server) wsHandler(hub *wsHub) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		token := r.URL.Query().Get("token")
-		if token == "" {
-			http.Error(w, "token required", http.StatusUnauthorized)
+		ticket := r.URL.Query().Get("ticket")
+		if ticket == "" || s.wsTickets == nil {
+			http.Error(w, "ticket required", http.StatusUnauthorized)
 			return
 		}
-		user, err := s.authRepo.UserForSession(r.Context(), tokenDigest(token), time.Now())
-		if err != nil {
+		ticketUserID, sessionHash, ok := s.wsTickets.Consume(ticket, time.Now())
+		if !ok {
+			http.Error(w, "invalid or expired ticket", http.StatusUnauthorized)
+			return
+		}
+		user, err := s.authRepo.UserForSession(r.Context(), sessionHash, time.Now())
+		if err != nil || user.ID != ticketUserID {
 			http.Error(w, "invalid or expired session", http.StatusUnauthorized)
 			return
 		}
@@ -167,7 +181,7 @@ func (s *v1Server) wsHandler(hub *wsHub) http.HandlerFunc {
 			conn:      conn,
 			userID:    user.ID,
 			projects:  s.projects,
-			tokenHash: tokenDigest(token),
+			tokenHash: sessionHash,
 			send:      make(chan wsMessage, 256),
 			hub:       hub,
 		}

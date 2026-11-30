@@ -47,12 +47,14 @@ func validateDueDate(value *string) error {
 const dummyBcryptHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
 
 type v1Server struct {
-	db           *sql.DB
-	authRepo     authRepository
-	projects     projectRepository
-	tasks        projectTaskRepository
-	loginLimiter *loginRateLimiter
-	wsHub        *wsHub
+	db            *sql.DB
+	authRepo      authRepository
+	projects      projectRepository
+	tasks         projectTaskRepository
+	loginLimiter  *loginRateLimiter
+	wsHub         *wsHub
+	wsTickets     *wsTicketStore
+	notifications notificationRepository
 }
 
 func (s *v1Server) routes() http.Handler {
@@ -65,11 +67,21 @@ func (s *v1Server) routes() http.Handler {
 	if s.tasks == nil {
 		s.tasks = sqliteProjectTaskRepository{db: s.db}
 	}
+	if s.wsTickets == nil {
+		s.wsTickets = newWSTicketStore()
+	}
+	if s.notifications == nil {
+		s.notifications = sqliteNotificationRepository{db: s.db}
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/auth/register", s.register)
 	mux.HandleFunc("POST /api/v1/auth/login", loginRateLimitHandler(s.loginLimiter, s.login))
+	mux.HandleFunc("POST /api/v1/auth/ws-ticket", s.auth(s.issueWebSocketTicket))
 	mux.HandleFunc("POST /api/v1/auth/logout", s.auth(s.logout))
 	mux.HandleFunc("GET /api/v1/me", s.auth(s.me))
+	mux.HandleFunc("GET /api/v1/notifications", s.auth(s.listNotifications))
+	mux.HandleFunc("PATCH /api/v1/notifications/{notificationID}", s.auth(s.markNotificationRead))
+	mux.HandleFunc("POST /api/v1/notifications/read-all", s.auth(s.markAllNotificationsRead))
 	mux.HandleFunc("GET /api/v1/projects", s.auth(s.listProjects))
 	mux.HandleFunc("POST /api/v1/projects", s.auth(s.createProject))
 	mux.HandleFunc("PATCH /api/v1/projects/{projectID}", s.auth(s.updateProject))
@@ -171,6 +183,20 @@ func (s *v1Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"token": token, "token_type": "Bearer", "expires_at": expires.Format(time.RFC3339Nano), "user": user})
 }
+func (s *v1Server) issueWebSocketTicket(w http.ResponseWriter, r *http.Request, user identity) {
+	parts := strings.Fields(r.Header.Get("Authorization"))
+	ticket, expires, err := s.wsTickets.Issue(user.ID, tokenDigest(parts[1]), time.Now())
+	if errors.Is(err, errWSTicketLimit) {
+		writeJSON(w, 429, map[string]string{"error": "too many outstanding WebSocket tickets"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": "could not create WebSocket ticket"})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ticket": ticket, "expires_at": expires.UTC().Format(time.RFC3339Nano)})
+}
+
 func (s *v1Server) logout(w http.ResponseWriter, r *http.Request, _ identity) {
 	parts := strings.Fields(r.Header.Get("Authorization"))
 	if err := s.authRepo.RevokeSession(r.Context(), tokenDigest(parts[1])); err != nil {
@@ -512,7 +538,7 @@ func (s *v1Server) createTask(w http.ResponseWriter, r *http.Request, user ident
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	task, err := s.tasks.Create(r.Context(), pid, user.ID, in.Title, in.Description, in.Priority, in.AssigneeID, in.DueDate)
+	task, notice, err := s.tasks.Create(r.Context(), pid, user.ID, in.Title, in.Description, in.Priority, in.AssigneeID, in.DueDate)
 	if errors.Is(err, errAssigneeNotProjectMember) {
 		writeJSON(w, 400, map[string]string{"error": "assignee must be a project member"})
 		return
@@ -525,6 +551,7 @@ func (s *v1Server) createTask(w http.ResponseWriter, r *http.Request, user ident
 		data, _ := json.Marshal(task)
 		s.wsHub.Broadcast(wsMessage{Type: "task_created", ProjectID: pid, Data: data})
 	}
+	s.publishNotification(notice)
 	writeJSON(w, 201, task)
 }
 func (s *v1Server) getTask(w http.ResponseWriter, r *http.Request, user identity) {
@@ -623,7 +650,7 @@ func (s *v1Server) updateTask(w http.ResponseWriter, r *http.Request, user ident
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	updated, err := s.tasks.Update(r.Context(), t, *in.Version, user.ID, previousStatus)
+	updated, notice, err := s.tasks.Update(r.Context(), t, *in.Version, user.ID, previousStatus)
 	if errors.Is(err, errAssigneeNotProjectMember) {
 		writeJSON(w, 400, map[string]string{"error": "assignee must be a project member"})
 		return
@@ -644,6 +671,7 @@ func (s *v1Server) updateTask(w http.ResponseWriter, r *http.Request, user ident
 		data, _ := json.Marshal(updated)
 		s.wsHub.Broadcast(wsMessage{Type: "task_updated", ProjectID: updated.ProjectID, Data: data})
 	}
+	s.publishNotification(notice)
 	writeJSON(w, 200, updated)
 }
 func (s *v1Server) taskIDForRequest(w http.ResponseWriter, r *http.Request, projectID int64) (int64, bool) {
@@ -700,7 +728,7 @@ func (s *v1Server) createTaskComment(w http.ResponseWriter, r *http.Request, use
 		writeJSON(w, 400, map[string]string{"error": "comment must contain 1 to 5000 characters"})
 		return
 	}
-	comment, err := s.tasks.CreateComment(r.Context(), projectID, taskID, user.ID, body)
+	comment, notice, err := s.tasks.CreateComment(r.Context(), projectID, taskID, user.ID, body)
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "database error"})
 		return
@@ -709,6 +737,7 @@ func (s *v1Server) createTaskComment(w http.ResponseWriter, r *http.Request, use
 		data, _ := json.Marshal(comment)
 		s.wsHub.Broadcast(wsMessage{Type: "comment_created", ProjectID: projectID, Data: data})
 	}
+	s.publishNotification(notice)
 	writeJSON(w, 201, comment)
 }
 
@@ -755,6 +784,12 @@ func (s *v1Server) deleteTask(w http.ResponseWriter, r *http.Request, user ident
 	if !deleted {
 		writeJSON(w, 404, map[string]string{"error": "task not found"})
 		return
+	}
+	if s.wsHub != nil {
+		data, _ := json.Marshal(struct {
+			ID int64 `json:"id"`
+		}{ID: tid})
+		s.wsHub.Broadcast(wsMessage{Type: "task_deleted", ProjectID: pid, Data: data})
 	}
 	w.WriteHeader(204)
 }

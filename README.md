@@ -39,9 +39,10 @@ Kachingo 是一个用 Go 构建的轻量级项目任务协作服务。它提供�
 - 项目任务增删改查，支持状态、关键词、分页和优先级
 - SQLite 持久化，外键约束、索引和按版本执行的 SQL migration
 - 项目资源按成员关系隔离；viewer 只读
-- **WebSocket 实时协作**：任务变更、评论发布实时推送给项目在线成员；服务端每 30 秒 ping，60 秒无响应断开
+- **WebSocket 实时协作**：任务创建、更新和删除及评论实时推送给项目在线成员；评论保持展开时同步刷新，服务端每 30 秒 ping，60 秒无响应断开。握手使用 30 秒、一次性连接 ticket，不再把长期 session token 放进 URL
+- **站内通知**：收到任务指派或作为负责人收到评论时通知；UTC 截止前一天及首次逾期提醒各一次。可查看未读数、标记已读并跳转任务，不接邮件
 - 原有 `/api/tasks` JSON 文件接口暂时保留，便于兼容旧用法
-- 内嵌网页看板：登录、项目创建、任务看板、状态流转、评论和成员管理；使用 WebSocket 实时刷新，适合大学生小组直接使用
+- 内嵌网页看板：登录、项目创建、任务看板、状态流转、评论和成员管理；新增实时站内通知收件箱，可查看未读数、标记已读并跳转任务
 - HTTP 服务超时、请求体大小限制、健康检查和优雅关闭
 
 ## 快速开始
@@ -73,12 +74,16 @@ go run . import-legacy --project-id 1 --actor-id 1
 
 ## API
 
-`GET /healthz` 检查进程存活；`GET /readyz` 通过有时限的数据库 Ping 检查服务是否可接收流量，数据库不可用时返回 503。新版业务接口统一使用 `/api/v1`。除注册和登录外，其余业务接口需要传入 `Authorization: Bearer <token>`。
+`GET /healthz` 检查进程存活；`GET /readyz` 通过有时限的数据库 Ping 检查服务是否可接收流量，数据库不可用时返回 503。新版业务接口统一使用 `/api/v1`。除注册和登录外，其余 HTTP 业务接口需要传入 `Authorization: Bearer <token>`；WebSocket 握手单独使用经 bearer 会话换取的一次性 ticket。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `POST` | `/api/v1/auth/register` | 注册用户；字段 `email`、`name`、`password` |
 | `POST` | `/api/v1/auth/login` | 登录并返回 24 小时 bearer session |
+| `POST` | `/api/v1/auth/ws-ticket` | 使用 bearer session 换取 30 秒、一次性 WebSocket ticket |
+| `GET` | `/api/v1/notifications` | 分页查看通知与未读数（`limit`、`offset`） |
+| `PATCH` | `/api/v1/notifications/{notificationID}` | 将本人仍可访问项目中的通知标为已读 |
+| `POST` | `/api/v1/notifications/read-all` | 将本人所有可见通知标为已读 |
 | `POST` | `/api/v1/auth/logout` | 撤销当前 session |
 | `GET` | `/api/v1/me` | 获取当前用户 |
 | `GET` / `POST` | `/api/v1/projects` | 列出已加入项目 / 创建项目 |
@@ -116,7 +121,7 @@ curl -X POST http://localhost:8080/api/v1/projects/1/tasks \
 
 任务状态为 `open`、`in_progress` 或 `done`；优先级为 `low`、`normal` 或 `high`。可选负责人必须是项目成员，截止日期使用 `YYYY-MM-DD`。任务列表支持 `status`、`q`、`assignee_id`、`unassigned=true`、`overdue=true`、`limit`（1-100）和 `offset`。`q` 对标题和描述执行不区分大小写的子串搜索，`%`、`_` 等字符按字面匹配。任务响应包含 `version`；更新时必须提交刚读取到的版本，成功后版本递增，过期版本返回 409，缺少版本返回 428。PATCH 中 `assignee_id: null` 或 `due_date: null` 可清除对应字段；移除成员会自动清除其项目任务指派。任务创建和状态变化会原子记录操作者与状态前后值，活动历史按发生顺序读取。任务评论限制为 1-5000 个 Unicode 字符，按创建顺序返回；viewer 只读，删除任务时评论一并清理。没有项目成员关系时，项目返回 404；viewer 写入返回 403。
 
-**WebSocket 实时推送**：`GET /ws?token=<bearer_token>` 升级到 WebSocket 连接。服务端每 30 秒发送 ping，客户端需响应 pong。任务创建、更新和评论发布会实时推送 JSON 消息给项目在线成员：`{"type": "task_created"|"task_updated"|"comment_created", "project_id": <id>, "data": <resource>}`。客户端应实现断线自动重连。
+**WebSocket 实时推送**：浏览器先以 `Authorization: Bearer <token>` 调用 `POST /api/v1/auth/ws-ticket`，再用返回的 30 秒一次性 ticket 建立 `GET /ws?ticket=<ticket>` 连接。长期 bearer token 不作为 WebSocket 查询参数接受；ticket 成功使用一次后即失效，logout 后未使用的 ticket 也会失效；每个 session 最多有 8 张未消费 ticket，服务单实例最多持有 4096 张有效 ticket。服务端每 30 秒发送 ping，客户端需响应 pong。任务创建、更新、删除和评论事件发给项目成员；`notification_created` 仅发送给该通知的接收者。消息使用 JSON：`{"type": "task_created"|"task_updated"|"task_deleted"|"comment_created"|"notification_created", "project_id": <id>, "data": <resource>}`。客户端应实现断线自动重连。
 
 ## 代码结构
 
@@ -156,14 +161,14 @@ docker compose up --build
 
     docker compose run --rm kachingo backup --file /data/backups/kachingo-$(date +%Y%m%d-%H%M%S).db
 
-备份使用 SQLite online backup API，可在服务运行时执行；输出文件必须不存在。恢复前停止服务，并指定一个尚不存在的数据库路径：
+备份使用 SQLite online backup API，可在服务运行时执行；输出文件必须不存在。恢复前停止服务。将主数据库及存在的 `-wal`、`-shm`、`-journal` 同名旁文件备份/重命名；不要删除未知文件。恢复程序检测到目标旁文件时会拒绝写入。指定一个没有主库或旁文件的数据库路径：
 
     docker compose stop kachingo
-    docker compose run --rm --entrypoint sh kachingo -c 'mv /data/kachingo.db /data/kachingo.db.before-restore'
+    docker compose run --rm --entrypoint sh kachingo -c 'stamp=$(date +%Y%m%d-%H%M%S); for suffix in "" -wal -shm -journal; do file="/data/kachingo.db$suffix"; if [ -e "$file" ]; then saved="$file.before-restore-$stamp"; if [ -e "$saved" ]; then echo "refusing to overwrite $saved" >&2; exit 1; fi; mv "$file" "$saved"; fi; done'
     docker compose run --rm kachingo restore --file /data/backups/kachingo-YYYYMMDD-HHMMSS.db --database /data/kachingo.db
     docker compose up -d
 
-恢复会先检查备份完整性，且拒绝覆盖已有文件。恢复成功后启动服务，应用会按需执行数据库迁移。将备份另存到独立存储，避免与数据卷故障同时丢失。
+恢复会先检查备份完整性，拒绝覆盖已有主库或发现旧 SQLite 旁文件，并保留拒绝覆盖的文件不变。安全移动主库与 sidecar 后恢复，再启动服务、按需执行数据库迁移并抽查业务数据。将备份另存到独立存储，避免与数据卷故障同时丢失。
 
 ## API 契约与 CI
 
@@ -176,10 +181,11 @@ OpenAPI 3.1 契约位于 `openapi.yaml`。GitHub Actions 在 Go 1.22 上执行�
 | 范围 | 当前边界与改进方向 |
 | --- | --- |
 | 网页会话 | Bearer token 保存在 localStorage，页面脚本可读取。后续考虑使用 HttpOnly、Secure Cookie，并配套 CSRF 防护。 |
-| 实时连接 | WebSocket 握手使用 URL 查询参数传递 token，部署时需避免代理及日志系统记录查询字符串。后续可评估短期连接凭证。 |
+| 实时连接 | WebSocket 使用短时一次性 ticket 查询参数，避免长期 session token 泄露；ticket 仍应通过 HTTPS 领取，并避免代理、监控记录完整查询字符串。 |
 | 限流与部署 | 登录限流计数随进程重启清空。多实例可使用共享存储或可信网关统一限流。公开部署还需配置 HTTPS 反向代理和监控告警。 |
 | 网页与 API | 组长可在网页成员列表切换编辑和只读角色。组长和编辑成员可在创建任务时指定负责人，也可在任务卡片上改派或清空负责人。只读成员可以查看分工。项目成员可在看板勾选「仅看逾期」，按 UTC 日期筛选已过截止日且未完成的任务，结果按列分页。 |
-| 产品规划 | 邮件邀请与通知、附件、更多任务筛选与统计、操作审计与管理员管理、找回密码均在待实现范围。 |
+| 通知与提醒 | 站内通知目前覆盖任务指派、负责人收到的新评论、截止前一天及首次逾期。worker 每分钟按 UTC 日期扫描，通知按接收人/任务/阶段/截止日唯一去重；不发送邮件。多副本部署前需把 worker 改为单领锁或共享任务调度。 |
+| 产品规划 | 面向未注册成员的邮件邀请与邮件通知、附件、更多任务筛选与统计、操作审计与管理员管理、找回密码均在待实现范围。 |
 
 ## 开发记录
 

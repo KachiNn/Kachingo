@@ -59,6 +59,23 @@ paths:
       responses:
         '200': { description: Session created }
         '401': { description: Invalid credentials }
+  /api/v1/auth/ws-ticket:
+    post:
+      summary: Issue a one-time WebSocket ticket
+      description: Requires the bearer session in Authorization. The returned ticket is valid for 30 seconds, can be used once, and is invalidated when its session is revoked. At most eight unexpired tickets may exist per session and 4096 per service instance.
+      responses:
+        '200':
+          description: One-time WebSocket ticket
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ticket, expires_at]
+                properties:
+                  ticket: { type: string }
+                  expires_at: { type: string, format: date-time }
+        '401': { description: Missing or invalid bearer token }
+        '429': { description: Too many outstanding WebSocket tickets for this session }
   /api/v1/auth/logout:
     post:
       summary: Revoke the current session
@@ -71,6 +88,33 @@ paths:
       responses:
         '200': { description: Current user }
         '401': { description: Missing or invalid bearer token }
+  /api/v1/notifications:
+    get:
+      summary: List notifications for current project memberships
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        '200':
+          description: Notification page with unread count
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NotificationPage' }
+        '401': { description: Missing or invalid bearer token }
+  /api/v1/notifications/read-all:
+    post:
+      summary: Mark all current notifications as read
+      responses:
+        '204': { description: Notifications marked as read }
+        '401': { description: Missing or invalid bearer token }
+  /api/v1/notifications/{notificationID}:
+    patch:
+      summary: Mark a notification as read (recipient only)
+      parameters:
+        - { name: notificationID, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '204': { description: Notification marked as read }
+        '404': { description: Notification not found for current member }
   /api/v1/projects:
     get:
       summary: List projects the current user belongs to
@@ -293,18 +337,39 @@ paths:
   /ws:
     get:
       summary: Establish WebSocket connection for real-time collaboration
-      description: Upgrade to WebSocket; server sends ping every 30s, client must respond with pong. Task create/update and comment create events are broadcast to project members in JSON format.
+      description: Upgrade to WebSocket with a one-time ticket. The server sends ping every 30s; clients must respond with pong. Task create/update/delete and comment events go to project members; notification_created is sent only to its recipient.
       security: []
       parameters:
-        - name: token
+        - name: ticket
           in: query
           required: true
           schema: { type: string }
-          description: Bearer session token for authentication
+          description: Single-use ticket from POST /api/v1/auth/ws-ticket; expires after 30 seconds. Long-lived bearer tokens are rejected here.
       responses:
         '101': { description: Switching Protocols to WebSocket }
-        '401': { description: Missing or invalid token }
+        '401': { description: Missing, expired, replayed, or revoked-session ticket }
 components:
+  schemas:
+    Notification:
+      type: object
+      required: [id, project_id, type, message, created_at]
+      properties:
+        id: { type: integer }
+        project_id: { type: integer }
+        task_id: { type: [integer, 'null'] }
+        type: { type: string, enum: [task_assigned, task_commented, due_soon, overdue] }
+        message: { type: string }
+        created_at: { type: string }
+        read_at: { type: [string, 'null'] }
+    NotificationPage:
+      type: object
+      required: [items, total, unread, limit, offset]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Notification' } }
+        total: { type: integer }
+        unread: { type: integer }
+        limit: { type: integer }
+        offset: { type: integer }
   securitySchemes:
     bearerAuth:
       type: http

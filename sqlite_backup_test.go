@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -77,6 +78,76 @@ func TestBackupDoesNotCreateMissingSource(t *testing.T) {
 	}
 	if _, statErr := os.Stat(source); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("missing source was created: %v", statErr)
+	}
+}
+
+func TestBackupRejectsSQLiteSidecarsAndPreservesThem(t *testing.T) {
+	dir := t.TempDir()
+	database := filepath.Join(dir, "source.db")
+	db, err := openDatabase(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		t.Run(suffix, func(t *testing.T) {
+			backup := filepath.Join(t.TempDir(), "backup.db")
+			sidecar := backup + suffix
+			contents := []byte("preserve old SQLite sidecar")
+			if err := os.WriteFile(sidecar, contents, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := backupDatabase(context.Background(), database, backup)
+			if err == nil || !strings.Contains(err.Error(), "sidecar") {
+				t.Fatalf("backup error=%v, want sidecar refusal", err)
+			}
+			got, err := os.ReadFile(sidecar)
+			if err != nil || string(got) != string(contents) {
+				t.Fatalf("sidecar changed: %q, %v", got, err)
+			}
+			if _, err := os.Stat(backup); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("backup target created: %v", err)
+			}
+		})
+	}
+}
+
+func TestRestoreRejectsSQLiteSidecarsAndPreservesThem(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "source.db")
+	db, err := openDatabase(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	backup := filepath.Join(dir, "backup.db")
+	if err := backupDatabase(context.Background(), source, backup); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		t.Run(suffix, func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), "restored.db")
+			sidecar := target + suffix
+			contents := []byte("preserve existing SQLite sidecar")
+			if err := os.WriteFile(sidecar, contents, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := restoreDatabase(context.Background(), backup, target)
+			if err == nil || !strings.Contains(err.Error(), "sidecar") {
+				t.Fatalf("restore error = %v, want sidecar refusal", err)
+			}
+			got, err := os.ReadFile(sidecar)
+			if err != nil || string(got) != string(contents) {
+				t.Fatalf("sidecar changed: %q, %v", got, err)
+			}
+			if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("restore target created: %v", err)
+			}
+		})
 	}
 }
 

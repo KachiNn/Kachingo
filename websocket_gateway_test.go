@@ -3,7 +3,6 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/gorilla/websocket"
@@ -24,7 +23,7 @@ func TestWebSocketHandshakeThroughRequestLogging(t *testing.T) {
 	mux.Handle("/api/v1/", v1.routes())
 	server := httptest.NewServer(requestLogging(mux))
 	defer server.Close()
-	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/ws?token=" + token
+	wsURL := wsTestURLAtPath(t, server, v1.routes(), "/ws", token)
 	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, nil)
 	if err != nil {
 		t.Fatalf("dial through requestLogging failed: %v", err)

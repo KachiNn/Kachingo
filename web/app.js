@@ -2,7 +2,7 @@
 const $ = (id) => document.getElementById(id);
 const STATUSES = [['open', '待办'], ['in_progress', '进行中'], ['done', '已完成']];
 const PRIORITY = { low: '低', normal: '中', high: '高' };
-const state = { token: localStorage.getItem('kachingo_token') || '', user: null, project: null, memberNames: new Map(), ws: null, retry: 0, timer: null };
+const state = { token: localStorage.getItem('kachingo_token') || '', user: null, project: null, memberNames: new Map(), ws: null, wsConnecting: false, wsRequest: 0, retry: 0, timer: null, notificationOffset: 0 };
 
 function el(tag, props, ...children) {
   const node = document.createElement(tag);
@@ -81,6 +81,13 @@ function signOut(expired) {
   closeAssignment();
   if (state.ws) { state.ws.onclose = null; state.ws.close(); state.ws = null; }
   clearTimeout(state.timer);
+  state.timer = null;
+  state.wsRequest++;
+  state.wsConnecting = false;
+  if ($("notification-dialog").open) $("notification-dialog").close();
+  $("notification-count").hidden = true;
+  $("notifications-list").replaceChildren();
+  state.notificationOffset = 0;
   state.token = ''; state.user = null; state.project = null;
   localStorage.removeItem('kachingo_token');
   $('app-view').hidden = true; $('user-box').hidden = true; $('auth-view').hidden = false;
@@ -92,11 +99,58 @@ async function logout() {
   signOut(false);
 }
 
+async function loadNotifications(append = false) {
+  if (!state.token) return;
+  const token = state.token;
+  const offset = append ? state.notificationOffset : 0;
+  const page = await api('/notifications?limit=50&offset=' + offset);
+  if (state.token !== token) return;
+  const list = $('notifications-list');
+  if (!append) {
+    list.replaceChildren();
+    state.notificationOffset = 0;
+  }
+  for (const item of page.items) {
+    const button = el('button', {
+      type: 'button',
+      class: item.read_at ? 'notification-item' : 'notification-item unread',
+      onclick: () => guarded(() => openNotification(item))
+    }, el('span', {}, item.message), el('span', { class: 'meta' }, item.created_at.replace('T', ' ').slice(0, 16)));
+    list.append(el('li', {}, button));
+  }
+  state.notificationOffset += page.items.length;
+  const count = $('notification-count');
+  count.textContent = page.unread > 99 ? '99+' : String(page.unread);
+  count.hidden = page.unread === 0;
+  $('notifications-empty').hidden = state.notificationOffset > 0;
+  $('notifications-more').hidden = state.notificationOffset >= page.total;
+  $('notifications-read-all').disabled = page.unread === 0;
+}
+
+async function openNotification(item) {
+  if (!item.read_at) await api('/notifications/' + item.id, { method: 'PATCH' });
+  const projects = await api('/projects');
+  const project = projects.find(candidate => candidate.id === item.project_id);
+  $('notification-dialog').close();
+  await loadNotifications();
+  if (!project) {
+    notify('无法访问该通知所属项目', true);
+    return;
+  }
+  await openProject(project);
+  if (item.task_id != null) {
+    const card = Array.from(document.querySelectorAll('.task')).find(node => node.dataset.taskId === String(item.task_id));
+    if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    else notify('任务已删除或不在当前看板页');
+  }
+}
+
 async function enterApp() {
   if (!state.user) state.user = await api('/me');
   $('user-name').textContent = state.user.name || state.user.email;
   $('auth-view').hidden = true; $('app-view').hidden = false; $('user-box').hidden = false;
   await loadProjects();
+  await loadNotifications();
 }
 
 /* ---------- 项目 ---------- */
@@ -142,7 +196,7 @@ async function openProject(project) {
   await guarded(loadMembers);
   if (state.project !== project) return;
   await loadBoard();
-  connectLive();
+  void guarded(connectLive);
 }
 
 /* ---------- 看板 ---------- */
@@ -189,7 +243,7 @@ async function loadBoard() {
     const head = el('h3', {}, el('span', {}, label), el('span', { class: 'badge' }, String(col.total)));
     const box = el('div', { class: 'column' }, head);
     for (const task of col.items) box.append(renderTask(task, index, today));
-    if (overdue && !col.items.length) box.append(el('p', { class: 'meta' }, '暂无逾期任务'));
+    if (!col.items.length) box.append(el('p', { class: 'meta' }, overdue ? '暂无逾期任务' : '暂无任务'));
     if (overdue && (col.total > boardLimit || offsets[index] > 0)) {
       const pages = el('div', { class: 'board-pages' });
       const button = (label, offset) => el('button', { class: 'small', type: 'button', onclick: () => guarded(async () => {
@@ -211,7 +265,7 @@ function renderTask(task, columnIndex, today) {
   const canWrite = state.project.role !== 'viewer';
   const overdue = task.due_date && task.due_date < today && task.status !== 'done';
   const meta = '优先级 ' + (PRIORITY[task.priority] || task.priority) + (task.due_date ? ' · 截止 ' + task.due_date : '') + (overdue ? '（已逾期）' : '');
-  const card = el('div', { class: 'task' });
+  const card = el('div', { class: 'task', 'data-task-id': String(task.id) });
   const comments = el('div', { class: 'comments', hidden: '' });
   card.append(el('div', { class: 'title', onclick: () => guarded(() => toggleComments(task, comments)) }, task.title), el('div', { class: overdue ? 'meta overdue' : 'meta' }, meta));
   const assignee = task.assignee_id == null ? '未分配' : (state.memberNames.get(task.assignee_id) || '成员 #' + task.assignee_id);
@@ -361,6 +415,7 @@ async function loadMembers() {
 
   const list = $('members');
   list.replaceChildren();
+  if (members.length === 0) list.append(el('li', { class: 'meta' }, '暂无成员'));
   for (const member of members) {
     const badge = el('span', { class: 'badge' }, member.role);
     const actions = el('div', { class: 'member-actions' }, badge);
@@ -409,10 +464,13 @@ async function loadMembers() {
 async function addMember(event) {
   event.preventDefault();
   await guarded(async () => {
-    await api('/projects/' + state.project.id + '/members', { method: 'POST', body: { email: $('member-email').value.trim(), role: $('member-role').value } });
+    const project = state.project;
+    if (!project) return;
+    await api('/projects/' + project.id + '/members', { method: 'POST', body: { email: $('member-email').value.trim(), role: $('member-role').value } });
+    if (state.project !== project) return;
     $('member-email').value = '';
     await loadMembers();
-    notify('已添加成员');
+    if (state.project === project) notify('已添加成员');
   });
 }
 
@@ -423,34 +481,81 @@ function setLive(on) {
   badge.classList.toggle('on', on);
 }
 
-function connectLive() {
-  if (state.ws || !state.token) return;
-  const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(scheme + '//' + location.host + '/ws?token=' + encodeURIComponent(state.token));
-  state.ws = ws;
-  let pending = 0;
-  ws.onopen = () => { state.retry = 0; setLive(true); };
-  ws.onmessage = (event) => {
-    let msg;
-    try { msg = JSON.parse(event.data); } catch (_) { return; }
-    if (!state.project || msg.project_id !== state.project.id) return;
-    if (msg.type === 'comment_created') return;
-    clearTimeout(pending);
-    pending = setTimeout(() => guarded(loadBoard), 200);
-  };
-  ws.onclose = () => {
-    state.ws = null;
-    setLive(false);
-    if (!state.token) return;
-    state.retry = Math.min(state.retry + 1, 6);
-    state.timer = setTimeout(connectLive, 1000 * 2 ** state.retry);
-  };
+function scheduleLiveReconnect() {
+  if (!state.token || state.timer) return;
+  state.retry = Math.min(state.retry + 1, 6);
+  state.timer = setTimeout(() => {
+    state.timer = null;
+    void guarded(connectLive);
+  }, 1000 * 2 ** state.retry);
+}
+
+async function connectLive() {
+  if (state.ws || state.wsConnecting || !state.token) return;
+  const request = ++state.wsRequest;
+  const token = state.token;
+  state.wsConnecting = true;
+  try {
+    const { ticket } = await api('/auth/ws-ticket', { method: 'POST' });
+    if (state.wsRequest !== request || state.token !== token || state.ws) return;
+    const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(scheme + '//' + location.host + '/ws?ticket=' + encodeURIComponent(ticket));
+    state.ws = ws;
+    let pending = 0;
+    ws.onopen = () => { state.retry = 0; setLive(true); };
+    ws.onmessage = (event) => {
+      let msg;
+      try { msg = JSON.parse(event.data); } catch (_) { return; }
+      if (msg.type === 'notification_created') {
+        void guarded(() => loadNotifications());
+        return;
+      }
+      if (!state.project || msg.project_id !== state.project.id) return;
+      if (msg.type === 'comment_created') {
+        const taskID = msg.data && Number.isSafeInteger(msg.data.task_id) ? msg.data.task_id : 0;
+        const project = state.project;
+        const card = taskID ? document.querySelector('.task[data-task-id="' + taskID + '"]') : null;
+        const box = card && card.querySelector('.comments');
+        if (box && !box.hidden) {
+          void guarded(async () => {
+            const task = await api('/projects/' + project.id + '/tasks/' + taskID);
+            if (state.project === project && box.isConnected && !box.hidden) await renderComments(task, box);
+          });
+        }
+        return;
+      }
+      clearTimeout(pending);
+      pending = setTimeout(() => guarded(loadBoard), 200);
+    };
+    ws.onclose = () => {
+      if (state.ws !== ws) return;
+      state.ws = null;
+      clearTimeout(pending);
+      setLive(false);
+      scheduleLiveReconnect();
+    };
+  } catch (error) {
+    if (state.wsRequest === request && state.token === token) scheduleLiveReconnect();
+    throw error;
+  } finally {
+    if (state.wsRequest === request) state.wsConnecting = false;
+  }
 }
 
 /* ---------- 启动 ---------- */
 $('auth-form').addEventListener('submit', authenticate);
 $('auth-toggle').addEventListener('click', () => setMode(!registerMode));
 $('logout').addEventListener('click', logout);
+$('notifications-open').addEventListener('click', () => guarded(async () => {
+  await loadNotifications();
+  $('notification-dialog').showModal();
+}));
+$('notifications-close').addEventListener('click', () => $('notification-dialog').close());
+$('notifications-read-all').addEventListener('click', () => guarded(async () => {
+  await api('/notifications/read-all', { method: 'POST' });
+  await loadNotifications();
+}));
+$('notifications-more').addEventListener('click', () => guarded(() => loadNotifications(true)));
 $('project-form').addEventListener('submit', createProject);
 $('task-form').addEventListener('submit', createTask);
 $('board-overdue').addEventListener('change', () => guarded(async () => {

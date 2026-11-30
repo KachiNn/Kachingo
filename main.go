@@ -344,21 +344,26 @@ func taskHandler(store *Store) http.HandlerFunc {
 	}
 }
 
+func runSubcommand(args []string) (bool, error) {
+	if len(args) == 0 {
+		return false, nil
+	}
+	switch args[0] {
+	case "import-legacy":
+		return true, runLegacyImport(args[1:])
+	case "backup", "restore":
+		return true, runDatabaseCommand(args)
+	default:
+		return true, errors.New("unknown command: " + args[0] + " (expected import-legacy, backup, or restore)")
+	}
+}
+
 func main() {
-	if len(os.Args) > 1 {
-		var err error
-		switch os.Args[1] {
-		case "import-legacy":
-			err = runLegacyImport(os.Args[2:])
-		case "backup", "restore":
-			err = runDatabaseCommand(os.Args[1:])
-		}
+	if handled, err := runSubcommand(os.Args[1:]); handled {
 		if err != nil {
 			log.Fatal(err)
 		}
-		if os.Args[1] == "import-legacy" || os.Args[1] == "backup" || os.Args[1] == "restore" {
-			return
-		}
+		return
 	}
 	addr := os.Getenv("ADDR")
 	if addr == "" {
@@ -409,12 +414,16 @@ func main() {
 	}
 	stopped := make(chan os.Signal, 1)
 	signal.Notify(stopped, syscall.SIGINT, syscall.SIGTERM)
+	workerCtx, cancelWorkers := context.WithCancel(context.Background())
+	defer cancelWorkers()
 	go func() {
 		<-stopped
+		cancelWorkers()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = server.Shutdown(ctx)
 	}()
+	go runDeadlineNotificationWorker(workerCtx, v1.notifications, hub)
 	log.Printf("任务 API 正在监听 %s（SQLite：%s；旧版 JSON：%s）", addr, databaseFile, dataFile)
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)

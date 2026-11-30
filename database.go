@@ -11,12 +11,15 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	_ "modernc.org/sqlite"
 )
 
 //go:embed migrations/*.sql
 var migrationFiles embed.FS
+
+var memoryDBSequence atomic.Uint64
 
 func openDatabase(path string) (*sql.DB, error) {
 	if path != ":memory:" {
@@ -26,7 +29,7 @@ func openDatabase(path string) (*sql.DB, error) {
 	}
 	dsn := path
 	if path == ":memory:" {
-		dsn = "file:kachingo-test?mode=memory&cache=shared"
+		dsn = fmt.Sprintf("file:kachingo-test-%d?mode=memory&cache=shared&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)", memoryDBSequence.Add(1))
 	} else {
 		dsn = "file:" + filepath.ToSlash(path) + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
 	}

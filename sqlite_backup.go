@@ -123,6 +123,9 @@ func backupDatabase(ctx context.Context, databasePath, backupPath string) (final
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	if err := ensureNoSQLiteSidecars(backupPath); err != nil {
+		return err
+	}
 	source, err := openDatabase(databasePath)
 	if err != nil {
 		return fmt.Errorf("open SQLite database: %w", err)
@@ -148,6 +151,9 @@ func backupDatabase(ctx context.Context, databasePath, backupPath string) (final
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	if err := ensureNoSQLiteSidecars(backupPath); err != nil {
+		return err
+	}
 	if err := os.Link(tempPath, backupPath); err != nil {
 		return err
 	}
@@ -161,6 +167,9 @@ func restoreDatabase(ctx context.Context, backupPath, databasePath string) (fina
 	if _, err := os.Stat(databasePath); err == nil {
 		return fmt.Errorf("restore target already exists: %s", databasePath)
 	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := ensureNoSQLiteSidecars(databasePath); err != nil {
 		return err
 	}
 	if err := verifySQLiteFile(backupPath); err != nil {
@@ -194,8 +203,23 @@ func restoreDatabase(ctx context.Context, backupPath, databasePath string) (fina
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	if err := ensureNoSQLiteSidecars(databasePath); err != nil {
+		return err
+	}
 	if err := os.Link(tempPath, databasePath); err != nil {
 		return err
+	}
+	return nil
+}
+
+func ensureNoSQLiteSidecars(databasePath string) error {
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		path := databasePath + suffix
+		if _, err := os.Lstat(path); err == nil {
+			return fmt.Errorf("restore target sidecar already exists: %s; preserve or rename it before restoring", path)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	return nil
 }

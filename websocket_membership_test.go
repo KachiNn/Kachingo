@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -43,13 +42,12 @@ func TestWebSocketStopsBroadcastAfterMemberRemoval(t *testing.T) {
 
 	server := httptest.NewServer(v1.wsHandler(hub))
 	defer server.Close()
-	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
-	ownerConn, _, err := websocket.DefaultDialer.Dial(wsURL+"?token="+ownerToken, nil)
+	ownerConn, _, err := websocket.DefaultDialer.Dial(wsTestURL(t, server, handler, ownerToken), nil)
 	if err != nil {
 		t.Fatalf("owner dial failed: %v", err)
 	}
 	defer ownerConn.Close()
-	memberConn, _, err := websocket.DefaultDialer.Dial(wsURL+"?token="+memberToken, nil)
+	memberConn, _, err := websocket.DefaultDialer.Dial(wsTestURL(t, server, handler, memberToken), nil)
 	if err != nil {
 		t.Fatalf("member dial failed: %v", err)
 	}
