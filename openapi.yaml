@@ -2,11 +2,16 @@ openapi: 3.1.0
 info:
   title: Kachingo API
   version: 1.0.0
-  description: Multi-user project and task collaboration API.
+  description: >-
+    Multi-user project and task collaboration API. Authenticated requests may
+    use a Bearer token or a session cookie. Cookie-authenticated requests other
+    than GET and HEAD require a same-origin Origin and an X-CSRF-Token header
+    matching the kachingo_csrf cookie and bound to the session.
 servers:
   - url: http://localhost:8080
 security:
   - bearerAuth: []
+  - cookieAuth: []
 paths:
   /healthz:
     get:
@@ -45,7 +50,12 @@ paths:
   /api/v1/auth/login:
     post:
       security: []
-      summary: Create a bearer session
+      summary: Create a session
+      description: Returns a Bearer token by default. Cookie mode requires a same-origin Origin and sets an HttpOnly session cookie and a readable CSRF cookie.
+      parameters:
+        - name: X-Kachingo-Auth
+          in: header
+          schema: { type: string, enum: [bearer, cookie], default: bearer }
       requestBody:
         required: true
         content:
@@ -57,12 +67,30 @@ paths:
                 email: { type: string, format: email }
                 password: { type: string }
       responses:
-        '200': { description: Session created }
+        '200': { description: 'Session created, with Set-Cookie headers in cookie mode' }
         '401': { description: Invalid credentials }
+        '403': { description: Cookie login requires a same-origin Origin }
+        '429': { description: Too many failed login attempts }
+  /api/v1/auth/cookie-session:
+    post:
+      summary: Rotate a Bearer session to browser cookies
+      security:
+        - bearerAuth: []
+      description: Revokes the original Bearer credential and preserves its expiry. Intended for migration of existing browser sessions.
+      parameters:
+        - name: Origin
+          in: header
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Replacement cookies set. Response body contains the user and expiry time. }
+        '401': { description: 'Missing, invalid, or expired Bearer session' }
+        '403': { description: Same-origin request required }
+        '500': { description: Session migration failed }
   /api/v1/auth/ws-ticket:
     post:
       summary: Issue a one-time WebSocket ticket
-      description: Requires the bearer session in Authorization. The returned ticket is valid for 30 seconds, can be used once, and is invalidated when its session is revoked. At most eight unexpired tickets may exist per session and 4096 per service instance.
+      description: The returned ticket is valid for 30 seconds, can be used once, and is invalidated when its session is revoked. At most eight unexpired tickets may exist per session and 4096 per service instance.
       responses:
         '200':
           description: One-time WebSocket ticket
@@ -74,20 +102,22 @@ paths:
                 properties:
                   ticket: { type: string }
                   expires_at: { type: string, format: date-time }
-        '401': { description: Missing or invalid bearer token }
-        '429': { description: Too many outstanding WebSocket tickets for this session }
+        '401': { description: Missing or invalid session }
+        '403': { description: Cookie CSRF validation failed }
+        '429': { description: Too many outstanding WebSocket tickets }
   /api/v1/auth/logout:
     post:
       summary: Revoke the current session
       responses:
-        '204': { description: Session revoked }
-        '401': { description: Missing or invalid bearer token }
+        '204': { description: Session revoked and browser cookies expired for cookie authentication }
+        '401': { description: Missing or invalid session }
+        '403': { description: Cookie CSRF validation failed }
   /api/v1/me:
     get:
       summary: Return the authenticated user
       responses:
         '200': { description: Current user }
-        '401': { description: Missing or invalid bearer token }
+        '401': { description: Missing or invalid session }
   /api/v1/notifications:
     get:
       summary: List notifications for current project memberships
@@ -100,13 +130,13 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/NotificationPage' }
-        '401': { description: Missing or invalid bearer token }
+        '401': { description: Missing or invalid session }
   /api/v1/notifications/read-all:
     post:
       summary: Mark all current notifications as read
       responses:
         '204': { description: Notifications marked as read }
-        '401': { description: Missing or invalid bearer token }
+        '401': { description: Missing or invalid session }
   /api/v1/notifications/{notificationID}:
     patch:
       summary: Mark a notification as read (recipient only)
@@ -120,7 +150,7 @@ paths:
       summary: List projects the current user belongs to
       responses:
         '200': { description: Project list }
-        '401': { description: Missing or invalid bearer token }
+        '401': { description: Missing or invalid session }
     post:
       summary: Create a project
       requestBody:
@@ -347,7 +377,7 @@ paths:
           description: Single-use ticket from POST /api/v1/auth/ws-ticket; expires after 30 seconds. Long-lived bearer tokens are rejected here.
       responses:
         '101': { description: Switching Protocols to WebSocket }
-        '401': { description: Missing, expired, replayed, or revoked-session ticket }
+        '401': { description: 'Missing, expired, replayed, or revoked-session ticket' }
 components:
   schemas:
     Notification:
@@ -375,3 +405,7 @@ components:
       type: http
       scheme: bearer
       bearerFormat: opaque session token
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: kachingo_session

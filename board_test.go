@@ -13,7 +13,7 @@ type boardTaskRepoStub struct {
 	err error
 }
 
-func (s boardTaskRepoStub) Board(context.Context, int64, int) ([]boardColumn, error) {
+func (s boardTaskRepoStub) Board(context.Context, int64, int64, int) ([]boardColumn, error) {
 	return nil, s.err
 }
 
@@ -68,7 +68,8 @@ func TestBoardEndpoint(t *testing.T) {
 }
 
 func TestBoardEndpointDatabaseError(t *testing.T) {
-	s := &v1Server{projects: boardProjectRepoStub{role: "owner"}, tasks: boardTaskRepoStub{err: errors.New("boom")}}
+	repo := boardTaskRepoStub{err: errors.New("boom")}
+	s := &v1Server{projects: boardProjectRepoStub{role: "owner"}, tasks: repo, taskApp: taskService{reader: repo, writer: repo}}
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/projects/1/board", nil)
 	req.SetPathValue("projectID", "1")
 	rec := httptest.NewRecorder()

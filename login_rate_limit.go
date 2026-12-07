@@ -80,7 +80,14 @@ func (l *loginRateLimiter) failed(key string) {
 func (l *loginRateLimiter) succeeded(key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.entries, key)
+	entry := l.entries[key]
+	if entry.reserved <= 1 {
+		delete(l.entries, key)
+		return
+	}
+	entry.reserved--
+	entry.failures = 0
+	l.entries[key] = entry
 }
 
 func (l *loginRateLimiter) canceled(key string) {
@@ -131,11 +138,6 @@ func loginRateLimitHandler(limiter *loginRateLimiter, next http.HandlerFunc) htt
 				writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many login attempts; try again later"})
 				return
 			}
-			defer func() {
-				if r.Context().Err() != nil {
-					limiter.canceled(key)
-				}
-			}()
 		}
 		next(w, r)
 	}

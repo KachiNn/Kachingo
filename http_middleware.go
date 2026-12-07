@@ -45,10 +45,23 @@ func requestID() string {
 	}
 	return hex.EncodeToString(data[:])
 }
+
+func validRequestID(value string) bool {
+	if len(value) == 0 || len(value) > 64 {
+		return false
+	}
+	for _, char := range value {
+		if !(char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || char == '-' || char == '_' || char == '.') {
+			return false
+		}
+	}
+	return true
+}
+
 func requestLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimSpace(r.Header.Get("X-Request-ID"))
-		if len(id) == 0 || len(id) > 64 {
+		if !validRequestID(id) {
 			id = requestID()
 		}
 		w.Header().Set("X-Request-ID", id)

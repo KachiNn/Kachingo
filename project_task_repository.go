@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 var (
@@ -13,16 +14,24 @@ var (
 	errAssigneeNotProjectMember = errors.New("assignee is not a project member")
 )
 
-type projectTaskRepository interface {
-	List(context.Context, int64, string, string, int64, bool, bool, int, int) (projectTaskPage, error)
-	Board(context.Context, int64, int) ([]boardColumn, error)
+type projectTaskReader interface {
+	List(context.Context, int64, int64, string, string, int64, bool, bool, int, int) (projectTaskPage, error)
+	Board(context.Context, int64, int64, int) ([]boardColumn, error)
+	Get(context.Context, int64, int64, int64) (projectTask, error)
+	Events(context.Context, int64, int64, int64) ([]taskEvent, error)
+	ListComments(context.Context, int64, int64, int64) ([]taskComment, error)
+}
+
+type projectTaskWriter interface {
 	Create(context.Context, int64, int64, string, string, string, *int64, *string) (projectTask, *notification, error)
-	Get(context.Context, int64, int64) (projectTask, error)
-	Update(context.Context, projectTask, int64, int64, string) (projectTask, *notification, error)
-	Events(context.Context, int64, int64) ([]taskEvent, error)
-	ListComments(context.Context, int64, int64) ([]taskComment, error)
+	Update(context.Context, projectTask, int64, int64) (projectTask, *notification, error)
 	CreateComment(context.Context, int64, int64, int64, string) (taskComment, *notification, error)
-	Delete(context.Context, int64, int64) (bool, error)
+	Delete(context.Context, int64, int64, int64) (bool, error)
+}
+
+type projectTaskRepository interface {
+	projectTaskReader
+	projectTaskWriter
 }
 type sqliteProjectTaskRepository struct{ db *sql.DB }
 
@@ -32,14 +41,19 @@ type boardColumn struct {
 	Items  []projectTask `json:"items"`
 }
 
-func (repo sqliteProjectTaskRepository) Board(ctx context.Context, projectID int64, limit int) ([]boardColumn, error) {
+func (repo sqliteProjectTaskRepository) Board(ctx context.Context, projectID, userID int64, limit int) ([]boardColumn, error) {
+	tx, err := repo.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
 	columns := make([]boardColumn, 0, 3)
 	for _, status := range []string{"open", "in_progress", "done"} {
 		column := boardColumn{Status: status, Items: make([]projectTask, 0)}
-		if err := repo.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM project_tasks WHERE project_id=? AND status=?", projectID, status).Scan(&column.Total); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM project_tasks WHERE project_id=? AND status=? AND EXISTS (SELECT 1 FROM project_members WHERE project_id=? AND user_id=?)", projectID, status, projectID, userID).Scan(&column.Total); err != nil {
 			return nil, err
 		}
-		rows, err := repo.db.QueryContext(ctx, "SELECT id,project_id,title,description,status,priority,created_at,updated_at,version,assignee_id,due_date FROM project_tasks WHERE project_id=? AND status=? ORDER BY due_date IS NULL,due_date,id LIMIT ?", projectID, status, limit)
+		rows, err := tx.QueryContext(ctx, "SELECT id,project_id,title,description,status,priority,created_at,updated_at,version,assignee_id,due_date FROM project_tasks WHERE project_id=? AND status=? AND EXISTS (SELECT 1 FROM project_members WHERE project_id=? AND user_id=?) ORDER BY due_date IS NULL,due_date,id LIMIT ?", projectID, status, projectID, userID, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -61,16 +75,20 @@ func (repo sqliteProjectTaskRepository) Board(ctx context.Context, projectID int
 	return columns, nil
 }
 
-func (repo sqliteProjectTaskRepository) List(ctx context.Context, projectID int64, status, query string, assigneeID int64, unassigned, overdue bool, limit, offset int) (projectTaskPage, error) {
+func (repo sqliteProjectTaskRepository) List(ctx context.Context, projectID, userID int64, status, query string, assigneeID int64, unassigned, overdue bool, limit, offset int) (projectTaskPage, error) {
 	pattern := "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(query) + "%"
-	var page projectTaskPage
-	page.Limit, page.Offset = limit, offset
-	filters := "project_id=? AND (?='' OR status=?) AND (?='' OR (title LIKE ? ESCAPE '!' OR description LIKE ? ESCAPE '!')) AND (?=0 OR assignee_id=?) AND (?=0 OR assignee_id IS NULL) AND (?=0 OR (due_date < date('now') AND status != 'done'))"
-	args := []any{projectID, status, status, query, pattern, pattern, boolInt(assigneeID > 0), assigneeID, boolInt(unassigned), boolInt(overdue)}
-	if err := repo.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM project_tasks WHERE "+filters, args...).Scan(&page.Total); err != nil {
+	page := projectTaskPage{Limit: limit, Offset: offset}
+	tx, err := repo.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
 		return page, err
 	}
-	rows, err := repo.db.QueryContext(ctx, "SELECT id,project_id,title,description,status,priority,created_at,updated_at,version,assignee_id,due_date FROM project_tasks WHERE "+filters+" ORDER BY due_date IS NULL,due_date,id LIMIT ? OFFSET ?", append(args, limit, offset)...)
+	defer tx.Rollback()
+	filters := "project_id=? AND EXISTS (SELECT 1 FROM project_members WHERE project_id=? AND user_id=?) AND (?='' OR status=?) AND (?='' OR (title LIKE ? ESCAPE '!' OR description LIKE ? ESCAPE '!')) AND (?=0 OR assignee_id=?) AND (?=0 OR assignee_id IS NULL) AND (?=0 OR (due_date < ? AND status != 'done'))"
+	args := []any{projectID, projectID, userID, status, status, query, pattern, pattern, boolInt(assigneeID > 0), assigneeID, boolInt(unassigned), boolInt(overdue), time.Now().UTC().Format("2006-01-02")}
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM project_tasks WHERE "+filters, args...).Scan(&page.Total); err != nil {
+		return page, err
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT id,project_id,title,description,status,priority,created_at,updated_at,version,assignee_id,due_date FROM project_tasks WHERE "+filters+" ORDER BY due_date IS NULL,due_date,id LIMIT ? OFFSET ?", append(args, limit, offset)...)
 	if err != nil {
 		return page, err
 	}
@@ -94,6 +112,9 @@ func (repo sqliteProjectTaskRepository) Create(ctx context.Context, projectID, a
 		return projectTask{}, nil, err
 	}
 	defer tx.Rollback()
+	if err := requireProjectRole(ctx, tx, projectID, actorID, false); err != nil {
+		return projectTask{}, nil, err
+	}
 	if err := ensureProjectAssignee(ctx, tx, projectID, assigneeID); err != nil {
 		return projectTask{}, nil, err
 	}
@@ -115,25 +136,32 @@ func (repo sqliteProjectTaskRepository) Create(ctx context.Context, projectID, a
 			return projectTask{}, nil, err
 		}
 	}
+	var task projectTask
+	if err := scanProjectTask(tx.QueryRowContext(ctx, "SELECT id,project_id,title,description,status,priority,created_at,updated_at,version,assignee_id,due_date FROM project_tasks WHERE id=? AND project_id=?", id, projectID), &task); err != nil {
+		return projectTask{}, nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return projectTask{}, nil, err
 	}
-	task, err := repo.Get(ctx, projectID, id)
-	return task, notice, err
+	return task, notice, nil
 }
-func (repo sqliteProjectTaskRepository) Get(ctx context.Context, projectID, taskID int64) (projectTask, error) {
+func (repo sqliteProjectTaskRepository) Get(ctx context.Context, projectID, taskID, userID int64) (projectTask, error) {
 	var task projectTask
-	err := scanProjectTask(repo.db.QueryRowContext(ctx, "SELECT id,project_id,title,description,status,priority,created_at,updated_at,version,assignee_id,due_date FROM project_tasks WHERE id=? AND project_id=?", taskID, projectID), &task)
+	err := scanProjectTask(repo.db.QueryRowContext(ctx, "SELECT id,project_id,title,description,status,priority,created_at,updated_at,version,assignee_id,due_date FROM project_tasks WHERE id=? AND project_id=? AND EXISTS (SELECT 1 FROM project_members WHERE project_id=? AND user_id=?)", taskID, projectID, projectID, userID), &task)
 	return task, err
 }
-func (repo sqliteProjectTaskRepository) Update(ctx context.Context, task projectTask, expectedVersion, actorID int64, previousStatus string) (projectTask, *notification, error) {
+func (repo sqliteProjectTaskRepository) Update(ctx context.Context, task projectTask, expectedVersion, actorID int64) (projectTask, *notification, error) {
 	tx, err := repo.db.BeginTx(ctx, nil)
 	if err != nil {
 		return projectTask{}, nil, err
 	}
 	defer tx.Rollback()
+	if err := requireProjectRole(ctx, tx, task.ProjectID, actorID, false); err != nil {
+		return projectTask{}, nil, err
+	}
 	var previousAssignee sql.NullInt64
-	if err := tx.QueryRowContext(ctx, "SELECT assignee_id FROM project_tasks WHERE id=? AND project_id=?", task.ID, task.ProjectID).Scan(&previousAssignee); err != nil {
+	var previousStatus string
+	if err := tx.QueryRowContext(ctx, "SELECT assignee_id,status FROM project_tasks WHERE id=? AND project_id=?", task.ID, task.ProjectID).Scan(&previousAssignee, &previousStatus); err != nil {
 		return projectTask{}, nil, err
 	}
 	if err := ensureProjectAssignee(ctx, tx, task.ProjectID, task.AssigneeID); err != nil {
@@ -151,7 +179,7 @@ func (repo sqliteProjectTaskRepository) Update(ctx context.Context, task project
 		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
 			return projectTask{}, nil, err
 		}
-		_, getErr := repo.Get(ctx, task.ProjectID, task.ID)
+		_, getErr := repo.Get(ctx, task.ProjectID, task.ID, actorID)
 		if errors.Is(getErr, sql.ErrNoRows) {
 			return projectTask{}, nil, sql.ErrNoRows
 		}
@@ -172,14 +200,17 @@ func (repo sqliteProjectTaskRepository) Update(ctx context.Context, task project
 			return projectTask{}, nil, err
 		}
 	}
+	var updated projectTask
+	if err := scanProjectTask(tx.QueryRowContext(ctx, "SELECT id,project_id,title,description,status,priority,created_at,updated_at,version,assignee_id,due_date FROM project_tasks WHERE id=? AND project_id=?", task.ID, task.ProjectID), &updated); err != nil {
+		return projectTask{}, nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return projectTask{}, nil, err
 	}
-	updated, err := repo.Get(ctx, task.ProjectID, task.ID)
-	return updated, notice, err
+	return updated, notice, nil
 }
-func (repo sqliteProjectTaskRepository) Events(ctx context.Context, projectID, taskID int64) ([]taskEvent, error) {
-	rows, err := repo.db.QueryContext(ctx, "SELECT id,task_id,actor_id,event_type,from_status,to_status,created_at FROM task_events WHERE project_id=? AND task_id=? ORDER BY id", projectID, taskID)
+func (repo sqliteProjectTaskRepository) Events(ctx context.Context, projectID, taskID, userID int64) ([]taskEvent, error) {
+	rows, err := repo.db.QueryContext(ctx, "SELECT id,task_id,actor_id,event_type,from_status,to_status,created_at FROM task_events WHERE project_id=? AND task_id=? AND EXISTS (SELECT 1 FROM project_members WHERE project_id=? AND user_id=?) ORDER BY id", projectID, taskID, projectID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -198,8 +229,8 @@ func (repo sqliteProjectTaskRepository) Events(ctx context.Context, projectID, t
 	return events, nil
 }
 
-func (repo sqliteProjectTaskRepository) ListComments(ctx context.Context, projectID, taskID int64) ([]taskComment, error) {
-	rows, err := repo.db.QueryContext(ctx, "SELECT c.id,c.task_id,c.author_id,u.name,c.body,c.created_at FROM task_comments c LEFT JOIN users u ON u.id=c.author_id WHERE c.project_id=? AND c.task_id=? ORDER BY c.id", projectID, taskID)
+func (repo sqliteProjectTaskRepository) ListComments(ctx context.Context, projectID, taskID, userID int64) ([]taskComment, error) {
+	rows, err := repo.db.QueryContext(ctx, "SELECT c.id,c.task_id,c.author_id,u.name,c.body,c.created_at FROM task_comments c LEFT JOIN users u ON u.id=c.author_id WHERE c.project_id=? AND c.task_id=? AND EXISTS (SELECT 1 FROM project_members WHERE project_id=? AND user_id=?) ORDER BY c.id", projectID, taskID, projectID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -224,6 +255,9 @@ func (repo sqliteProjectTaskRepository) CreateComment(ctx context.Context, proje
 		return taskComment{}, nil, err
 	}
 	defer tx.Rollback()
+	if err := requireProjectRole(ctx, tx, projectID, authorID, false); err != nil {
+		return taskComment{}, nil, err
+	}
 	var assigneeID sql.NullInt64
 	var title string
 	if err := tx.QueryRowContext(ctx, "SELECT assignee_id,title FROM project_tasks WHERE id=? AND project_id=?", taskID, projectID).Scan(&assigneeID, &title); err != nil {
@@ -255,13 +289,27 @@ func (repo sqliteProjectTaskRepository) CreateComment(ctx context.Context, proje
 	return comment, notice, nil
 }
 
-func (repo sqliteProjectTaskRepository) Delete(ctx context.Context, projectID, taskID int64) (bool, error) {
-	result, err := repo.db.ExecContext(ctx, "DELETE FROM project_tasks WHERE id=? AND project_id=?", taskID, projectID)
+func (repo sqliteProjectTaskRepository) Delete(ctx context.Context, projectID, taskID, actorID int64) (bool, error) {
+	tx, err := repo.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if err := requireProjectRole(ctx, tx, projectID, actorID, false); err != nil {
+		return false, err
+	}
+	result, err := tx.ExecContext(ctx, "DELETE FROM project_tasks WHERE id=? AND project_id=?", taskID, projectID)
 	if err != nil {
 		return false, err
 	}
 	count, err := result.RowsAffected()
-	return count > 0, err
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 func ensureProjectAssignee(ctx context.Context, tx *sql.Tx, projectID int64, assigneeID *int64) error {
 	if assigneeID == nil {

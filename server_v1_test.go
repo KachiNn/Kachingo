@@ -45,7 +45,11 @@ func registerUser(t *testing.T, handler http.Handler, email string) string {
 	if created.Code != http.StatusCreated {
 		t.Fatalf("register status=%d body=%s", created.Code, created.Body.String())
 	}
-	logged := callAPI(handler, http.MethodPost, "/api/v1/auth/login", "", apiJSON(t, map[string]string{"email": email, "password": "secure-password-123"}))
+	loggedReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(apiJSON(t, map[string]string{"email": email, "password": "secure-password-123"})))
+	loggedReq.Header.Set("Content-Type", "application/json")
+	loggedReq.Header.Set(cookieAuthHeaderName, "bearer")
+	logged := httptest.NewRecorder()
+	handler.ServeHTTP(logged, loggedReq)
 	if logged.Code != http.StatusOK {
 		t.Fatalf("login status=%d body=%s", logged.Code, logged.Body.String())
 	}
@@ -383,7 +387,7 @@ func TestProjectCollaborationAuthorization(t *testing.T) {
 	if removeAssignedMember.Code != http.StatusNoContent {
 		t.Fatalf("remove assigned member status=%d", removeAssignedMember.Code)
 	}
-	afterRemoval, err := (&sqliteProjectTaskRepository{db: db}).Get(context.Background(), p.ID, task.ID)
+	afterRemoval, err := (&sqliteProjectTaskRepository{db: db}).Get(context.Background(), p.ID, task.ID, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

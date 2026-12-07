@@ -82,11 +82,16 @@ func scanNotification(row rowScanner) (notification, error) {
 
 func (repo sqliteNotificationRepository) List(ctx context.Context, userID int64, limit, offset int) (notificationPage, error) {
 	page := notificationPage{Items: make([]notification, 0), Limit: limit, Offset: offset}
-	const visible = " FROM notifications n JOIN project_members m ON m.project_id=n.project_id AND m.user_id=n.user_id WHERE n.user_id=?"
-	if err := repo.db.QueryRowContext(ctx, "SELECT COUNT(*),COALESCE(SUM(CASE WHEN n.read_at IS NULL THEN 1 ELSE 0 END),0)"+visible, userID).Scan(&page.Total, &page.Unread); err != nil {
+	tx, err := repo.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
 		return page, err
 	}
-	rows, err := repo.db.QueryContext(ctx, "SELECT n.id,n.user_id,n.project_id,n.task_id,n.type,n.message,n.created_at,n.read_at"+visible+" ORDER BY n.id DESC LIMIT ? OFFSET ?", userID, limit, offset)
+	defer tx.Rollback()
+	const visible = " FROM notifications n JOIN project_members m ON m.project_id=n.project_id AND m.user_id=n.user_id WHERE n.user_id=?"
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*),COALESCE(SUM(CASE WHEN n.read_at IS NULL THEN 1 ELSE 0 END),0)"+visible, userID).Scan(&page.Total, &page.Unread); err != nil {
+		return page, err
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT n.id,n.user_id,n.project_id,n.task_id,n.type,n.message,n.created_at,n.read_at"+visible+" ORDER BY n.id DESC LIMIT ? OFFSET ?", userID, limit, offset)
 	if err != nil {
 		return page, err
 	}

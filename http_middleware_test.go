@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -25,14 +26,27 @@ func TestRequestLoggingAddsRequestID(t *testing.T) {
 	}
 }
 
-func TestRequestLoggingReplacesOversizedRequestID(t *testing.T) {
+func TestRequestLoggingReplacesInvalidRequestIDs(t *testing.T) {
 	handler := requestLogging(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("X-Request-ID", string(make([]byte, 128)))
-	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, req)
-	id := recorder.Header().Get("X-Request-ID")
-	if len(id) != 32 {
-		t.Fatalf("generated request id length=%d, want 32", len(id))
+	for _, invalid := range []string{string(make([]byte, 128)), "bad\r\nid", "bad value", "bad,header"} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("X-Request-ID", invalid)
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		id := recorder.Header().Get("X-Request-ID")
+		if len(id) != 32 || !validRequestID(id) {
+			t.Errorf("invalid request ID %q produced response ID %q", invalid, id)
+		}
+	}
+}
+
+func TestValidRequestIDCharacterSet(t *testing.T) {
+	if !validRequestID("trace-1.a_b") {
+		t.Fatal("safe request ID rejected")
+	}
+	for _, value := range []string{"", "space value", "comma,value", "line\nbreak", strings.Repeat("a", 65)} {
+		if validRequestID(value) {
+			t.Errorf("invalid request ID accepted: %q", value)
+		}
 	}
 }

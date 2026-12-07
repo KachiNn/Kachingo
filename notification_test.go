@@ -36,6 +36,7 @@ func newNotificationFixture(t *testing.T, withHub bool) *notificationFixture {
 	if withHub {
 		server.wsHub = newWSHub(sqliteAuthRepository{db: db})
 		go server.wsHub.run()
+		t.Cleanup(server.wsHub.shutdown)
 	}
 	handler := server.routes()
 	ownerToken := registerUser(t, handler, "notifications-owner@example.com")

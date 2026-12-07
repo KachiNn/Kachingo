@@ -5,52 +5,25 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
 )
-
-type patchField[T any] struct {
-	Present bool
-	Value   *T
-}
-
-func (field *patchField[T]) UnmarshalJSON(data []byte) error {
-	field.Present = true
-	if string(data) == "null" {
-		field.Value = nil
-		return nil
-	}
-	var value T
-	if err := json.Unmarshal(data, &value); err != nil {
-		return err
-	}
-	field.Value = &value
-	return nil
-}
-
-func validateDueDate(value *string) error {
-	if value == nil {
-		return nil
-	}
-	parsed, err := time.Parse("2006-01-02", *value)
-	if err != nil || parsed.Format("2006-01-02") != *value {
-		return errors.New("due_date must use YYYY-MM-DD")
-	}
-	return nil
-}
 
 const dummyBcryptHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
 
 type v1Server struct {
 	db            *sql.DB
 	authRepo      authRepository
+	authCookies   authCookieConfig
+	auditLogger   *slog.Logger
 	projects      projectRepository
 	tasks         projectTaskRepository
+	taskApp       taskApplication
 	loginLimiter  *loginRateLimiter
 	wsHub         *wsHub
 	wsTickets     *wsTicketStore
@@ -67,6 +40,9 @@ func (s *v1Server) routes() http.Handler {
 	if s.tasks == nil {
 		s.tasks = sqliteProjectTaskRepository{db: s.db}
 	}
+	if s.taskApp == nil {
+		s.taskApp = taskService{reader: s.tasks, writer: s.tasks}
+	}
 	if s.wsTickets == nil {
 		s.wsTickets = newWSTicketStore()
 	}
@@ -76,8 +52,9 @@ func (s *v1Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/auth/register", s.register)
 	mux.HandleFunc("POST /api/v1/auth/login", loginRateLimitHandler(s.loginLimiter, s.login))
-	mux.HandleFunc("POST /api/v1/auth/ws-ticket", s.auth(s.issueWebSocketTicket))
+	mux.HandleFunc("POST /api/v1/auth/cookie-session", s.cookieSession)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.auth(s.logout))
+	mux.HandleFunc("POST /api/v1/auth/ws-ticket", s.auth(s.issueWebSocketTicket))
 	mux.HandleFunc("GET /api/v1/me", s.auth(s.me))
 	mux.HandleFunc("GET /api/v1/notifications", s.auth(s.listNotifications))
 	mux.HandleFunc("PATCH /api/v1/notifications/{notificationID}", s.auth(s.markNotificationRead))
@@ -103,16 +80,41 @@ func (s *v1Server) routes() http.Handler {
 
 func (s *v1Server) auth(next func(http.ResponseWriter, *http.Request, identity)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		parts := strings.Fields(r.Header.Get("Authorization"))
-		if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-			writeJSON(w, 401, map[string]string{"error": "bearer token required"})
+		config := s.authCookies.normalized()
+		var token string
+		cookieSession := false
+		if parts := strings.Fields(r.Header.Get("Authorization")); len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+			token = parts[1]
+		} else if token, cookieSession = cookieSessionToken(r, config); !cookieSession {
+			writeJSON(w, 401, map[string]string{"error": "bearer token or session cookie required"})
 			return
 		}
-		user, err := s.authRepo.UserForSession(r.Context(), tokenDigest(parts[1]), time.Now())
-		if err != nil {
+		digest := tokenDigest(token)
+		user, err := s.authRepo.UserForSession(r.Context(), digest, time.Now())
+		if errors.Is(err, sql.ErrNoRows) {
+			if cookieSession {
+				clearAuthCookies(w, config)
+			}
 			writeJSON(w, 401, map[string]string{"error": "invalid or expired session"})
 			return
 		}
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": "could not validate session"})
+			return
+		}
+		if cookieSession && !safeMethod(r.Method) {
+			csrfHash, csrfErr := s.authRepo.SessionCSRFHash(r.Context(), digest)
+			if csrfErr != nil && !errors.Is(csrfErr, sql.ErrNoRows) {
+				writeJSON(w, 500, map[string]string{"error": "could not validate session"})
+				return
+			}
+			if !validCSRFRequest(r, config, csrfHash) {
+				s.audit(w, r, "csrf_check", "rejected", user.ID)
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": errInvalidCookieCSRF.Error()})
+				return
+			}
+		}
+		r = withAuthSession(r, authSessionContext{digest: digest, cookie: cookieSession})
 		next(w, r, user)
 	}
 }
@@ -148,6 +150,13 @@ func (s *v1Server) register(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, user)
 }
 func (s *v1Server) login(w http.ResponseWriter, r *http.Request) {
+	client := clientAddress(r)
+	settled := false
+	defer func() {
+		if s.loginLimiter != nil && !settled {
+			s.loginLimiter.canceled(client)
+		}
+	}()
 	var in struct {
 		Email    string `json:"email"`
 		Password string `json:"password"`
@@ -156,14 +165,27 @@ func (s *v1Server) login(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "invalid JSON body"})
 		return
 	}
+	cookieMode := strings.EqualFold(strings.TrimSpace(r.Header.Get(cookieAuthHeaderName)), "cookie")
+	if cookieMode && !sameOriginRequest(r, s.authCookies) {
+		s.audit(w, r, "login", "origin_rejected", 0)
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "same-origin request required"})
+		return
+	}
 	user, hash, err := s.authRepo.AccountByEmail(r.Context(), strings.TrimSpace(strings.ToLower(in.Email)))
 	if err != nil {
 		hash = dummyBcryptHash
 	}
 	passwordErr := bcrypt.CompareHashAndPassword([]byte(hash), []byte(in.Password))
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		s.audit(w, r, "login", "error", 0)
+		writeJSON(w, 500, map[string]string{"error": "could not validate credentials"})
+		return
+	}
 	if err != nil || passwordErr != nil {
+		s.audit(w, r, "login", "invalid_credentials", 0)
 		if s.loginLimiter != nil {
-			s.loginLimiter.failed(clientAddress(r))
+			s.loginLimiter.failed(client)
+			settled = true
 		}
 		writeJSON(w, 401, map[string]string{"error": "invalid email or password"})
 		return
@@ -174,18 +196,79 @@ func (s *v1Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	expires := time.Now().UTC().Add(sessionLifetime)
+	if cookieMode {
+		csrfToken, csrfHash, err := newCSRFToken()
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": "could not create CSRF token"})
+			return
+		}
+		if err := s.authRepo.CreateCookieSession(r.Context(), user.ID, digest, csrfHash, expires); err != nil {
+			writeJSON(w, 500, map[string]string{"error": "could not create session"})
+			return
+		}
+		writeAuthCookies(w, s.authCookies, token, csrfToken, expires)
+		if s.loginLimiter != nil {
+			s.loginLimiter.succeeded(client)
+			settled = true
+		}
+		s.audit(w, r, "login", "succeeded", user.ID, slog.String("auth_mode", "cookie"))
+		writeJSON(w, 200, map[string]any{"auth_mode": "cookie", "expires_at": expires.Format(time.RFC3339Nano), "user": user})
+		return
+	}
 	if err := s.authRepo.CreateSession(r.Context(), user.ID, digest, expires); err != nil {
 		writeJSON(w, 500, map[string]string{"error": "could not create session"})
 		return
 	}
 	if s.loginLimiter != nil {
-		s.loginLimiter.succeeded(clientAddress(r))
+		s.loginLimiter.succeeded(client)
+		settled = true
 	}
+	s.audit(w, r, "login", "succeeded", user.ID, slog.String("auth_mode", "bearer"))
 	writeJSON(w, 200, map[string]any{"token": token, "token_type": "Bearer", "expires_at": expires.Format(time.RFC3339Nano), "user": user})
 }
-func (s *v1Server) issueWebSocketTicket(w http.ResponseWriter, r *http.Request, user identity) {
+
+func (s *v1Server) cookieSession(w http.ResponseWriter, r *http.Request) {
+	if !sameOriginRequest(r, s.authCookies) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "same-origin request required"})
+		return
+	}
 	parts := strings.Fields(r.Header.Get("Authorization"))
-	ticket, expires, err := s.wsTickets.Issue(user.ID, tokenDigest(parts[1]), time.Now())
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "bearer token required"})
+		return
+	}
+	oldDigest := tokenDigest(parts[1])
+	newToken, newDigest, err := newSessionToken()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create session"})
+		return
+	}
+	csrfToken, csrfHash, err := newCSRFToken()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create CSRF token"})
+		return
+	}
+	user, expiresAt, err := s.authRepo.RotateSessionToCookie(r.Context(), oldDigest, newDigest, csrfHash, time.Now())
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or expired session"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not migrate session"})
+		return
+	}
+	s.audit(w, r, "session_rotate", "succeeded", user.ID)
+	writeAuthCookies(w, s.authCookies, newToken, csrfToken, expiresAt)
+	writeJSON(w, http.StatusOK, map[string]any{"user": user, "expires_at": expiresAt.Format(time.RFC3339Nano)})
+}
+
+func (s *v1Server) issueWebSocketTicket(w http.ResponseWriter, r *http.Request, user identity) {
+	session, ok := authSessionFromRequest(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "session context missing"})
+		return
+	}
+	ticket, expires, err := s.wsTickets.Issue(user.ID, session.digest, time.Now())
 	if errors.Is(err, errWSTicketLimit) {
 		writeJSON(w, 429, map[string]string{"error": "too many outstanding WebSocket tickets"})
 		return
@@ -197,11 +280,19 @@ func (s *v1Server) issueWebSocketTicket(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, 200, map[string]any{"ticket": ticket, "expires_at": expires.UTC().Format(time.RFC3339Nano)})
 }
 
-func (s *v1Server) logout(w http.ResponseWriter, r *http.Request, _ identity) {
-	parts := strings.Fields(r.Header.Get("Authorization"))
-	if err := s.authRepo.RevokeSession(r.Context(), tokenDigest(parts[1])); err != nil {
+func (s *v1Server) logout(w http.ResponseWriter, r *http.Request, user identity) {
+	session, ok := authSessionFromRequest(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "session context missing"})
+		return
+	}
+	if err := s.authRepo.RevokeSession(r.Context(), session.digest); err != nil {
 		writeJSON(w, 500, map[string]string{"error": "could not revoke session"})
 		return
+	}
+	s.audit(w, r, "logout", "succeeded", user.ID)
+	if session.cookie {
+		clearAuthCookies(w, s.authCookies)
 	}
 	w.WriteHeader(204)
 }
@@ -276,6 +367,14 @@ func parseProjectID(r *http.Request) (int64, bool) {
 func (s *v1Server) role(ctx context.Context, projectID, userID int64) (string, error) {
 	return s.projects.Role(ctx, projectID, userID)
 }
+
+func writeProjectWriteError(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, errProjectWriteForbidden) {
+		return false
+	}
+	writeJSON(w, http.StatusForbidden, map[string]string{"error": "project membership does not allow this write"})
+	return true
+}
 func (s *v1Server) addMember(w http.ResponseWriter, r *http.Request, user identity) {
 	pid, ok := parseProjectID(r)
 	if !ok {
@@ -284,6 +383,7 @@ func (s *v1Server) addMember(w http.ResponseWriter, r *http.Request, user identi
 	}
 	role, err := s.role(r.Context(), pid, user.ID)
 	if err != nil || role != "owner" {
+		s.auditMembership(w, r, "member_add", "rejected", user.ID, pid, 0, "")
 		writeJSON(w, 404, map[string]string{"error": "project not found"})
 		return
 	}
@@ -309,13 +409,16 @@ func (s *v1Server) addMember(w http.ResponseWriter, r *http.Request, user identi
 		writeJSON(w, 500, map[string]string{"error": "database error"})
 		return
 	}
-	if err := s.projects.AddMember(r.Context(), pid, target.ID, in.Role); errors.Is(err, errMemberAlreadyAdded) {
+	if err := s.projects.AddMember(r.Context(), pid, user.ID, target.ID, in.Role); errors.Is(err, errMemberAlreadyAdded) {
 		writeJSON(w, 409, map[string]string{"error": "user is already a project member"})
+		return
+	} else if writeProjectWriteError(w, err) {
 		return
 	} else if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "database error"})
 		return
 	}
+	s.auditMembership(w, r, "member_add", "succeeded", user.ID, pid, target.ID, in.Role)
 	writeJSON(w, 201, map[string]any{"user": target, "role": in.Role})
 }
 func (s *v1Server) listMembers(w http.ResponseWriter, r *http.Request, user identity) {
@@ -323,7 +426,7 @@ func (s *v1Server) listMembers(w http.ResponseWriter, r *http.Request, user iden
 	if !ok {
 		return
 	}
-	items, err := s.projects.ListMembers(r.Context(), projectID)
+	items, err := s.projects.ListMembers(r.Context(), projectID, user.ID)
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "database error"})
 		return
@@ -339,6 +442,7 @@ func (s *v1Server) updateMemberRole(w http.ResponseWriter, r *http.Request, user
 	}
 	role, err := s.role(r.Context(), projectID, user.ID)
 	if err != nil || role != "owner" {
+		s.auditMembership(w, r, "member_role_update", "rejected", user.ID, projectID, 0, "")
 		writeJSON(w, 404, map[string]string{"error": "project not found"})
 		return
 	}
@@ -358,7 +462,10 @@ func (s *v1Server) updateMemberRole(w http.ResponseWriter, r *http.Request, user
 		writeJSON(w, 400, map[string]string{"error": "role must be editor or viewer"})
 		return
 	}
-	err = s.projects.UpdateMemberRole(r.Context(), projectID, memberID, in.Role)
+	err = s.projects.UpdateMemberRole(r.Context(), projectID, user.ID, memberID, in.Role)
+	if writeProjectWriteError(w, err) {
+		return
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		writeJSON(w, 404, map[string]string{"error": "project member not found"})
 		return
@@ -371,6 +478,7 @@ func (s *v1Server) updateMemberRole(w http.ResponseWriter, r *http.Request, user
 		writeJSON(w, 500, map[string]string{"error": "database error"})
 		return
 	}
+	s.auditMembership(w, r, "member_role_update", "succeeded", user.ID, projectID, memberID, in.Role)
 	w.WriteHeader(204)
 }
 
@@ -382,6 +490,7 @@ func (s *v1Server) removeMember(w http.ResponseWriter, r *http.Request, user ide
 	}
 	role, err := s.role(r.Context(), projectID, user.ID)
 	if err != nil || role != "owner" {
+		s.auditMembership(w, r, "member_remove", "rejected", user.ID, projectID, 0, "")
 		writeJSON(w, 404, map[string]string{"error": "project not found"})
 		return
 	}
@@ -390,7 +499,10 @@ func (s *v1Server) removeMember(w http.ResponseWriter, r *http.Request, user ide
 		writeJSON(w, 400, map[string]string{"error": "invalid user id"})
 		return
 	}
-	removed, err := s.projects.RemoveMember(r.Context(), projectID, memberID)
+	removed, err := s.projects.RemoveMember(r.Context(), projectID, user.ID, memberID)
+	if writeProjectWriteError(w, err) {
+		return
+	}
 	if errors.Is(err, errProjectOwnerProtected) {
 		writeJSON(w, 409, map[string]string{"error": "project owner cannot be removed"})
 		return
@@ -403,6 +515,7 @@ func (s *v1Server) removeMember(w http.ResponseWriter, r *http.Request, user ide
 		writeJSON(w, 500, map[string]string{"error": "database error"})
 		return
 	}
+	s.auditMembership(w, r, "member_remove", "succeeded", user.ID, projectID, memberID, "")
 	w.WriteHeader(204)
 }
 
@@ -437,7 +550,7 @@ func (s *v1Server) board(w http.ResponseWriter, r *http.Request, user identity) 
 		}
 		limit = parsed
 	}
-	columns, err := s.tasks.Board(r.Context(), pid, limit)
+	columns, err := s.taskApp.Board(r.Context(), pid, user.ID, limit)
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "database error"})
 		return
@@ -495,7 +608,7 @@ func (s *v1Server) listTasks(w http.ResponseWriter, r *http.Request, user identi
 		return
 	}
 	overdue := overdueRaw == "true"
-	page, err := s.tasks.List(r.Context(), pid, status, strings.TrimSpace(r.URL.Query().Get("q")), assigneeID, unassigned, overdue, limit, offset)
+	page, err := s.taskApp.List(r.Context(), pid, user.ID, status, strings.TrimSpace(r.URL.Query().Get("q")), assigneeID, unassigned, overdue, limit, offset)
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "database error"})
 		return
@@ -507,38 +620,19 @@ func (s *v1Server) createTask(w http.ResponseWriter, r *http.Request, user ident
 	if !ok {
 		return
 	}
-	var in struct {
-		Title       string  `json:"title"`
-		Description string  `json:"description"`
-		Priority    string  `json:"priority"`
-		AssigneeID  *int64  `json:"assignee_id"`
-		DueDate     *string `json:"due_date"`
-	}
+	var in createTaskCommand
 	if decodeJSON(w, r, &in) != nil {
 		writeJSON(w, 400, map[string]string{"error": "invalid JSON body"})
 		return
 	}
-	in.Title = strings.TrimSpace(in.Title)
-	if in.Title == "" || len(in.Title) > 200 {
-		writeJSON(w, 400, map[string]string{"error": "title must contain 1 to 200 bytes"})
-		return
-	}
-	if in.Priority == "" {
-		in.Priority = "normal"
-	}
-	if in.Priority != "low" && in.Priority != "normal" && in.Priority != "high" {
-		writeJSON(w, 400, map[string]string{"error": "invalid priority"})
-		return
-	}
-	if in.AssigneeID != nil && *in.AssigneeID < 1 {
-		writeJSON(w, 400, map[string]string{"error": "invalid assignee_id"})
-		return
-	}
-	if err := validateDueDate(in.DueDate); err != nil {
+	task, notice, err := s.taskApp.Create(r.Context(), pid, user.ID, in)
+	if errors.Is(err, errTaskTitleInvalid) || errors.Is(err, errTaskPriorityInvalid) || errors.Is(err, errTaskAssigneeInvalid) || errors.Is(err, errTaskDueDateInvalid) {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	task, notice, err := s.tasks.Create(r.Context(), pid, user.ID, in.Title, in.Description, in.Priority, in.AssigneeID, in.DueDate)
+	if writeProjectWriteError(w, err) {
+		return
+	}
 	if errors.Is(err, errAssigneeNotProjectMember) {
 		writeJSON(w, 400, map[string]string{"error": "assignee must be a project member"})
 		return
@@ -559,11 +653,11 @@ func (s *v1Server) getTask(w http.ResponseWriter, r *http.Request, user identity
 	if !ok {
 		return
 	}
-	taskID, ok := s.taskIDForRequest(w, r, projectID)
+	taskID, ok := s.taskIDForRequest(w, r, projectID, user.ID)
 	if !ok {
 		return
 	}
-	task, err := s.tasks.Get(r.Context(), projectID, taskID)
+	task, err := s.taskApp.Get(r.Context(), projectID, taskID, user.ID)
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "database error"})
 		return
@@ -581,76 +675,27 @@ func (s *v1Server) updateTask(w http.ResponseWriter, r *http.Request, user ident
 		writeJSON(w, 400, map[string]string{"error": "invalid task id"})
 		return
 	}
-	var in struct {
-		Title       *string            `json:"title"`
-		Description *string            `json:"description"`
-		Status      *string            `json:"status"`
-		Priority    *string            `json:"priority"`
-		AssigneeID  patchField[int64]  `json:"assignee_id"`
-		DueDate     patchField[string] `json:"due_date"`
-		Version     *int64             `json:"version"`
-	}
+	var in updateTaskCommand
 	if decodeJSON(w, r, &in) != nil {
 		writeJSON(w, 400, map[string]string{"error": "invalid JSON body"})
 		return
 	}
-	if in.Version == nil || *in.Version < 1 {
-		writeJSON(w, 428, map[string]string{"error": "current task version is required"})
+	updated, notice, err := s.taskApp.Update(r.Context(), pid, tid, user.ID, in)
+	if errors.Is(err, errTaskVersionRequired) {
+		writeJSON(w, http.StatusPreconditionRequired, map[string]string{"error": err.Error()})
 		return
 	}
-	if in.Title == nil && in.Description == nil && in.Status == nil && in.Priority == nil && !in.AssigneeID.Present && !in.DueDate.Present {
-		writeJSON(w, 400, map[string]string{"error": "invalid JSON body or no fields"})
+	if errors.Is(err, errTaskPatchEmpty) || errors.Is(err, errTaskTitleInvalid) || errors.Is(err, errTaskPriorityInvalid) || errors.Is(err, errTaskAssigneeInvalid) || errors.Is(err, errTaskDueDateInvalid) || errors.Is(err, errTaskStatusInvalid) {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	t, err := s.tasks.Get(r.Context(), pid, tid)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeJSON(w, 404, map[string]string{"error": "task not found"})
 		return
 	}
-	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": "database error"})
+	if writeProjectWriteError(w, err) {
 		return
 	}
-	previousStatus := t.Status
-	if in.Title != nil {
-		t.Title = strings.TrimSpace(*in.Title)
-		if t.Title == "" || len(t.Title) > 200 {
-			writeJSON(w, 400, map[string]string{"error": "title must contain 1 to 200 bytes"})
-			return
-		}
-	}
-	if in.Description != nil {
-		t.Description = *in.Description
-	}
-	if in.Status != nil {
-		t.Status = *in.Status
-		if !validStatus(t.Status) {
-			writeJSON(w, 400, map[string]string{"error": "invalid status"})
-			return
-		}
-	}
-	if in.Priority != nil {
-		t.Priority = *in.Priority
-		if t.Priority != "low" && t.Priority != "normal" && t.Priority != "high" {
-			writeJSON(w, 400, map[string]string{"error": "invalid priority"})
-			return
-		}
-	}
-	if in.AssigneeID.Present {
-		t.AssigneeID = in.AssigneeID.Value
-	}
-	if t.AssigneeID != nil && *t.AssigneeID < 1 {
-		writeJSON(w, 400, map[string]string{"error": "invalid assignee_id"})
-		return
-	}
-	if in.DueDate.Present {
-		t.DueDate = in.DueDate.Value
-	}
-	if err := validateDueDate(t.DueDate); err != nil {
-		writeJSON(w, 400, map[string]string{"error": err.Error()})
-		return
-	}
-	updated, notice, err := s.tasks.Update(r.Context(), t, *in.Version, user.ID, previousStatus)
 	if errors.Is(err, errAssigneeNotProjectMember) {
 		writeJSON(w, 400, map[string]string{"error": "assignee must be a project member"})
 		return
@@ -674,13 +719,13 @@ func (s *v1Server) updateTask(w http.ResponseWriter, r *http.Request, user ident
 	s.publishNotification(notice)
 	writeJSON(w, 200, updated)
 }
-func (s *v1Server) taskIDForRequest(w http.ResponseWriter, r *http.Request, projectID int64) (int64, bool) {
+func (s *v1Server) taskIDForRequest(w http.ResponseWriter, r *http.Request, projectID, userID int64) (int64, bool) {
 	taskID, err := strconv.ParseInt(r.PathValue("taskID"), 10, 64)
 	if err != nil || taskID < 1 {
 		writeJSON(w, 400, map[string]string{"error": "invalid task id"})
 		return 0, false
 	}
-	if _, err := s.tasks.Get(r.Context(), projectID, taskID); errors.Is(err, sql.ErrNoRows) {
+	if _, err := s.taskApp.Get(r.Context(), projectID, taskID, userID); errors.Is(err, sql.ErrNoRows) {
 		writeJSON(w, 404, map[string]string{"error": "task not found"})
 		return 0, false
 	} else if err != nil {
@@ -695,11 +740,11 @@ func (s *v1Server) listTaskComments(w http.ResponseWriter, r *http.Request, user
 	if !ok {
 		return
 	}
-	taskID, ok := s.taskIDForRequest(w, r, projectID)
+	taskID, ok := s.taskIDForRequest(w, r, projectID, user.ID)
 	if !ok {
 		return
 	}
-	comments, err := s.tasks.ListComments(r.Context(), projectID, taskID)
+	comments, err := s.taskApp.ListComments(r.Context(), projectID, taskID, user.ID)
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "database error"})
 		return
@@ -712,7 +757,7 @@ func (s *v1Server) createTaskComment(w http.ResponseWriter, r *http.Request, use
 	if !ok {
 		return
 	}
-	taskID, ok := s.taskIDForRequest(w, r, projectID)
+	taskID, ok := s.taskIDForRequest(w, r, projectID, user.ID)
 	if !ok {
 		return
 	}
@@ -723,12 +768,14 @@ func (s *v1Server) createTaskComment(w http.ResponseWriter, r *http.Request, use
 		writeJSON(w, 400, map[string]string{"error": "invalid JSON body"})
 		return
 	}
-	body := strings.TrimSpace(input.Body)
-	if body == "" || utf8.RuneCountInString(body) > 5000 {
-		writeJSON(w, 400, map[string]string{"error": "comment must contain 1 to 5000 characters"})
+	comment, notice, err := s.taskApp.CreateComment(r.Context(), projectID, taskID, user.ID, input.Body)
+	if errors.Is(err, errTaskCommentInvalid) {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	comment, notice, err := s.tasks.CreateComment(r.Context(), projectID, taskID, user.ID, body)
+	if writeProjectWriteError(w, err) {
+		return
+	}
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "database error"})
 		return
@@ -751,14 +798,14 @@ func (s *v1Server) listTaskEvents(w http.ResponseWriter, r *http.Request, user i
 		writeJSON(w, 400, map[string]string{"error": "invalid task id"})
 		return
 	}
-	if _, err := s.tasks.Get(r.Context(), pid, tid); errors.Is(err, sql.ErrNoRows) {
+	if _, err := s.taskApp.Get(r.Context(), pid, tid, user.ID); errors.Is(err, sql.ErrNoRows) {
 		writeJSON(w, 404, map[string]string{"error": "task not found"})
 		return
 	} else if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "database error"})
 		return
 	}
-	events, err := s.tasks.Events(r.Context(), pid, tid)
+	events, err := s.taskApp.Events(r.Context(), pid, tid, user.ID)
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "database error"})
 		return
@@ -776,7 +823,10 @@ func (s *v1Server) deleteTask(w http.ResponseWriter, r *http.Request, user ident
 		writeJSON(w, 400, map[string]string{"error": "invalid task id"})
 		return
 	}
-	deleted, err := s.tasks.Delete(r.Context(), pid, tid)
+	deleted, err := s.taskApp.Delete(r.Context(), pid, tid, user.ID)
+	if writeProjectWriteError(w, err) {
+		return
+	}
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "database error"})
 		return
@@ -792,7 +842,4 @@ func (s *v1Server) deleteTask(w http.ResponseWriter, r *http.Request, user ident
 		s.wsHub.Broadcast(wsMessage{Type: "task_deleted", ProjectID: pid, Data: data})
 	}
 	w.WriteHeader(204)
-}
-func validStatus(status string) bool {
-	return status == "open" || status == "in_progress" || status == "done"
 }

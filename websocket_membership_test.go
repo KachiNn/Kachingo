@@ -20,6 +20,7 @@ func TestWebSocketStopsBroadcastAfterMemberRemoval(t *testing.T) {
 
 	hub := newWSHub(sqliteAuthRepository{db: db})
 	go hub.run()
+	defer hub.shutdown()
 	v1 := &v1Server{db: db, wsHub: hub}
 	handler := v1.routes()
 	ownerToken := registerUser(t, handler, "ws-membership-owner@example.com")

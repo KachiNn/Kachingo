@@ -16,6 +16,7 @@ func TestWebSocketHandshakeThroughRequestLogging(t *testing.T) {
 	defer db.Close()
 	hub := newWSHub(sqliteAuthRepository{db: db})
 	go hub.run()
+	defer hub.shutdown()
 	v1 := &v1Server{db: db, wsHub: hub}
 	token := registerUser(t, v1.routes(), "ws-gateway@example.com")
 	mux := http.NewServeMux()

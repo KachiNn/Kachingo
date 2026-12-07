@@ -16,7 +16,9 @@ button:hover { opacity:.9; }
 button.link { background:none; color:var(--accent); padding:6px 0; }
 button.small { padding:2px 8px; font-size:12px; background:#edf0fb; color:var(--accent); white-space:nowrap; }
 .comments button.small { min-width:48px; }
-.layout { display:grid; grid-template-columns:240px 1fr; gap:16px; padding:16px 20px; align-items:start; }
+.layout { display:grid; grid-template-columns:240px minmax(0,1fr); gap:16px; padding:16px 20px; align-items:start; }
+#project-view { min-width:0; }
+#projects span:first-child, .bar h2 { overflow-wrap:anywhere; }
 .plain { list-style:none; margin:0 0 12px; padding:0; }
 .plain li { padding:6px 8px; border-radius:6px; cursor:pointer; display:flex; justify-content:space-between; }
 .plain li.active, .plain li:hover { background:#edf0fb; }
@@ -43,7 +45,13 @@ button.small { padding:2px 8px; font-size:12px; background:#edf0fb; color:var(--
 .board-filter { display:flex; align-items:center; gap:6px; width:fit-content; }
 .board-filter input { width:auto; margin:0; }
 .board-pages { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
-.board { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin-bottom:16px; }
+.project-stats { margin:16px 0 8px; }
+.project-stats h3 { font-size:14px; margin:0 0 6px; }
+.project-stats dl { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; margin:0; }
+.project-stats dl div { padding:8px 10px; background:var(--card); border:1px solid var(--line); border-radius:6px; }
+.project-stats dt { color:var(--muted); font-size:12px; }
+.project-stats dd { margin:0; font-weight:600; font-variant-numeric:tabular-nums; }
+.board { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-bottom:16px; }
 .column { background:#eceff7; border-radius:8px; padding:10px; min-height:120px; }
 .column h3 { margin:0 0 8px; font-size:14px; display:flex; justify-content:space-between; }
 .task { background:var(--card); border:1px solid var(--line); border-radius:6px; padding:8px 10px; margin-bottom:8px; }
@@ -51,6 +59,13 @@ button.small { padding:2px 8px; font-size:12px; background:#edf0fb; color:var(--
 .task .meta { color:var(--muted); font-size:12px; margin:2px 0 6px; }
 .task .meta.overdue { color:var(--danger); }
 .task .actions { display:flex; gap:6px; flex-wrap:wrap; }
+.column.drop-target { outline:2px solid var(--accent); outline-offset:-2px; }
+.task[draggable="true"] .title { cursor:grab; }
+.task-activity { margin-top:8px; font-size:13px; }
+.task-activity summary { cursor:pointer; color:var(--accent); }
+.activity-list { margin:6px 0; padding-left:20px; }
+.activity-list li { margin:4px 0; overflow-wrap:anywhere; }
+.activity-list time { display:block; color:var(--muted); font-size:12px; }
 .comments { margin-top:8px; border-top:1px dashed var(--line); padding-top:6px; font-size:13px; }
 .comments p { margin:4px 0; word-break:break-word; }
 .comments form { display:flex; gap:6px; margin-top:6px; }
@@ -67,4 +82,22 @@ button.small { padding:2px 8px; font-size:12px; background:#edf0fb; color:var(--
 .notification-item span { overflow-wrap:anywhere; }
 .notification-item .meta { color:var(--muted); font-size:12px; }
 #notifications-more { margin-top:8px; }
-@media (max-width:800px) { .top { flex-wrap:wrap; gap:8px; } .layout { grid-template-columns:1fr; } .board { grid-template-columns:1fr; } .inline, #task-form { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+@media (max-width:960px) {
+  .layout { grid-template-columns:minmax(0,1fr); }
+  #task-form { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+@media (max-width:700px) {
+  .top { flex-wrap:wrap; gap:8px; padding:12px; }
+  .layout { padding:12px; }
+  .board { grid-template-columns:minmax(0,1fr); }
+  .bar, .notification-heading { flex-wrap:wrap; }
+  .project-stats dl { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  #member-form { grid-template-columns:minmax(0,1fr); }
+  .task .actions button, .member-actions button, .board-pages button { min-height:44px; }
+  .comments input { min-width:0; }
+}
+@media (max-width:420px) {
+  #task-title { grid-column:1 / -1; }
+  .project-stats dl { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .notification-heading > div { flex-wrap:wrap; }
+}

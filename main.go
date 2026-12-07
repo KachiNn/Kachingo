@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -249,6 +250,14 @@ func parseListOptions(r *http.Request) (*bool, string, int, int, error) {
 	return done, values.Get("q"), limit, offset, nil
 }
 
+func registerLegacyTaskAPI(mux *http.ServeMux, store *Store, enabled bool) {
+	if !enabled {
+		return
+	}
+	mux.HandleFunc("/api/tasks", taskHandler(store))
+	mux.HandleFunc("/api/tasks/", taskHandler(store))
+}
+
 func taskHandler(store *Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/tasks" {
@@ -382,11 +391,11 @@ func main() {
 		log.Fatalf("加载 SQLite 数据库失败（%s）：%v", databaseFile, err)
 	}
 	defer db.Close()
-	store, err := newStore(dataFile)
-	if err != nil {
-		log.Fatalf("加载任务数据失败（%s）：%v", dataFile, err)
-	}
 	loginLimit, err := parseLoginRateLimit(os.Getenv("LOGIN_RATE_LIMIT"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	cookieConfig, err := parseAuthCookieConfig(os.Getenv("COOKIE_SECURE"), os.Getenv("PUBLIC_ORIGIN"))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -395,11 +404,17 @@ func main() {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /readyz", readinessHandler(db))
-	mux.HandleFunc("/api/tasks", taskHandler(store))
-	mux.HandleFunc("/api/tasks/", taskHandler(store))
+	legacyTasksEnabled := strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_LEGACY_TASK_API")), "true")
+	if legacyTasksEnabled {
+		store, err := newStore(dataFile)
+		if err != nil {
+			log.Fatalf("加载任务数据失败（%s）：%v", dataFile, err)
+		}
+		registerLegacyTaskAPI(mux, store, true)
+	}
 	hub := newWSHub(sqliteAuthRepository{db: db})
 	go hub.run()
-	v1 := &v1Server{db: db, loginLimiter: newLoginRateLimiter(loginLimit, time.Minute), wsHub: hub}
+	v1 := &v1Server{db: db, authCookies: cookieConfig, loginLimiter: newLoginRateLimiter(loginLimit, time.Minute), wsHub: hub}
 	registerWeb(mux)
 	mux.HandleFunc("GET /ws", v1.wsHandler(hub))
 	mux.Handle("/api/v1/", v1.routes())
@@ -412,20 +427,34 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
-	stopped := make(chan os.Signal, 1)
-	signal.Notify(stopped, syscall.SIGINT, syscall.SIGTERM)
-	workerCtx, cancelWorkers := context.WithCancel(context.Background())
-	defer cancelWorkers()
+	workerCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	workerDone := make(chan struct{})
 	go func() {
-		<-stopped
-		cancelWorkers()
+		defer close(workerDone)
+		runDeadlineNotificationWorker(workerCtx, v1.notifications, hub)
+	}()
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		<-workerCtx.Done()
+		hub.cancel()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = server.Shutdown(ctx)
+		if err := server.Shutdown(ctx); err != nil {
+			log.Printf("HTTP shutdown: %v", err)
+			_ = server.Close()
+		}
+		<-hub.done
+		<-workerDone
 	}()
-	go runDeadlineNotificationWorker(workerCtx, v1.notifications, hub)
-	log.Printf("任务 API 正在监听 %s（SQLite：%s；旧版 JSON：%s）", addr, databaseFile, dataFile)
+	legacyStatus := "旧版 JSON API：关闭"
+	if legacyTasksEnabled {
+		legacyStatus = fmt.Sprintf("旧版 JSON API：启用（%s）", dataFile)
+	}
+	log.Printf("任务 API 正在监听 %s（SQLite：%s；%s）", addr, databaseFile, legacyStatus)
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
+	<-shutdownDone
 }

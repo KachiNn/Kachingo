@@ -56,6 +56,7 @@ func TestWebSocketAuth(t *testing.T) {
 	defer db.Close()
 	hub := newWSHub(sqliteAuthRepository{db: db})
 	go hub.run()
+	defer hub.shutdown()
 	v1 := &v1Server{db: db, wsHub: hub}
 	handler := v1.wsHandler(hub)
 	ownerToken := registerUser(t, v1.routes(), "ws-owner@example.com")
@@ -119,6 +120,7 @@ func TestWebSocketBroadcast(t *testing.T) {
 	defer db.Close()
 	hub := newWSHub(sqliteAuthRepository{db: db})
 	go hub.run()
+	defer hub.shutdown()
 	v1 := &v1Server{db: db, wsHub: hub}
 
 	ownerToken := registerUser(t, v1.routes(), "ws-broadcast-owner@example.com")
@@ -206,6 +208,7 @@ func TestWebSocketTaskUpdate(t *testing.T) {
 	defer db.Close()
 	hub := newWSHub(sqliteAuthRepository{db: db})
 	go hub.run()
+	defer hub.shutdown()
 	v1 := &v1Server{db: db, wsHub: hub}
 
 	ownerToken := registerUser(t, v1.routes(), "ws-update-owner@example.com")
@@ -250,6 +253,7 @@ func TestWebSocketCommentCreated(t *testing.T) {
 	defer db.Close()
 	hub := newWSHub(sqliteAuthRepository{db: db})
 	go hub.run()
+	defer hub.shutdown()
 	v1 := &v1Server{db: db, wsHub: hub}
 
 	ownerToken := registerUser(t, v1.routes(), "ws-comment-owner@example.com")
