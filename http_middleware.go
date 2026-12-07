@@ -35,7 +35,12 @@ func (recorder *statusRecorder) Write(data []byte) (int, error) {
 func (recorder *statusRecorder) Unwrap() http.ResponseWriter { return recorder.ResponseWriter }
 
 func (recorder *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	return http.NewResponseController(recorder.ResponseWriter).Hijack()
+	conn, buffer, err := http.NewResponseController(recorder.ResponseWriter).Hijack()
+	if err == nil && recorder.status == 0 {
+		// The WebSocket upgrader writes the 101 response directly to the connection.
+		recorder.status = http.StatusSwitchingProtocols
+	}
+	return conn, buffer, err
 }
 
 func requestID() string {

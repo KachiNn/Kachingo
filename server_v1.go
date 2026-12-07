@@ -75,7 +75,10 @@ func (s *v1Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/projects/{projectID}/tasks/{taskID}/comments", s.auth(s.createTaskComment))
 	mux.HandleFunc("PATCH /api/v1/projects/{projectID}/tasks/{taskID}", s.auth(s.updateTask))
 	mux.HandleFunc("DELETE /api/v1/projects/{projectID}/tasks/{taskID}", s.auth(s.deleteTask))
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func (s *v1Server) auth(next func(http.ResponseWriter, *http.Request, identity)) http.HandlerFunc {
@@ -702,10 +705,6 @@ func (s *v1Server) updateTask(w http.ResponseWriter, r *http.Request, user ident
 	}
 	if errors.Is(err, errTaskVersionConflict) {
 		writeJSON(w, 409, map[string]string{"error": "task was changed by another request"})
-		return
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		writeJSON(w, 404, map[string]string{"error": "task not found"})
 		return
 	}
 	if err != nil {

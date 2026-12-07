@@ -3,12 +3,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"log"
 	"net/http"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
+
+const wsReadLimit = 4 * 1024
 
 var upgrader = websocket.Upgrader{}
 
@@ -128,16 +131,20 @@ func (c *wsConnection) readPump() {
 		case <-c.hub.ctx.Done():
 		}
 	}()
+	c.conn.SetReadLimit(wsReadLimit)
 	c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
 	c.conn.SetPongHandler(func(string) error {
 		c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
 		return nil
 	})
 	for {
-		_, _, err := c.conn.ReadMessage()
+		_, reader, err := c.conn.NextReader()
+		if err == nil {
+			_, err = io.Copy(io.Discard, reader)
+		}
 		if err != nil {
 			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-				log.Printf("ws read error user=%d: %v", c.userID, err)
+				log.Printf("ws read error user=%d: %q", c.userID, err.Error())
 			}
 			break
 		}
@@ -196,7 +203,7 @@ func (s *v1Server) wsHandler(hub *wsHub) http.HandlerFunc {
 				return r.Header.Get("Origin") == "" || sameOriginRequest(r, s.authCookies)
 			}
 		}
-		conn, err := requestUpgrader.Upgrade(w, r, nil)
+		conn, err := requestUpgrader.Upgrade(w, r, w.Header())
 		if err != nil {
 			log.Printf("ws upgrade failed user=%d: %v", user.ID, err)
 			return

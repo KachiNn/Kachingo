@@ -44,6 +44,9 @@ func TestBrowserCookieSession(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("cookie login: status=%d body=%s", response.Code, response.Body)
 	}
+	if got := response.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("cookie login Cache-Control=%q, want no-store", got)
+	}
 	var payload map[string]any
 	decodeResponse(t, response, &payload)
 	if _, hasToken := payload["token"]; hasToken || payload["auth_mode"] != "cookie" {
@@ -72,8 +75,8 @@ func TestBrowserCookieSession(t *testing.T) {
 		handler.ServeHTTP(w, r)
 		return w
 	}
-	if response := call(http.MethodGet, "/api/v1/me", "", "", nil); response.Code != http.StatusOK {
-		t.Fatalf("cookie me: status=%d", response.Code)
+	if response := call(http.MethodGet, "/api/v1/me", "", "", nil); response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("cookie me: status=%d Cache-Control=%q", response.Code, response.Header().Get("Cache-Control"))
 	}
 	const ticketPath = "/api/v1/auth/ws-ticket"
 	foreignCSRF := &http.Cookie{Name: csrf.Name, Value: "unbound-token"}
