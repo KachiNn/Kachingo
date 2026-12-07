@@ -24,6 +24,17 @@
 | [readiness.go](readiness.go) | 带超时的 DB Ping 区分进程仍运行和可接收业务流量。 | 就绪探针及本地 HTTP 冒烟。 |
 | [web.go](web.go) | 网页资源内嵌部署，CSP 限制为同源，设置防嵌入和内容嗅探头。 | HTML 响应测试、真实 Edge 主流程。 |
 
+## V2.0 发布核对
+
+| 发现 | 处理 |
+| --- | --- |
+| Go 工具链命中 GO-2026-6859 | 容器和主 CI 使用 Go 1.27.4。保留 Go 1.22 的源码兼容性检查。 |
+| Gorilla WebSocket 命中 GO-2026-6278 | 升级到漏洞库给出的上游修复提交，保留原有 WebSocket 路由。 |
+| WebSocket 读取整条消息，握手日志记成 200 | 流式读取并丢弃业务消息，限制单条为 4 KiB。握手返回请求 ID，日志记为 101。 |
+| 新版 API 的会话和私有数据响应缺少缓存限制 | 新版路由统一返回 Cache-Control: no-store。 |
+| 并发撤权后，旧任务版本可能先返回负责人校验错误 | 写事务先判断版本，再校验负责人，过期版本返回 409。 |
+| SQLite 的 URI 路径没有转义 | 主库、备份与恢复共用带转义的文件 URI。 |
+
 ## 运行边界
 
-SQLite 单连接、进程内限流以及内存 WebSocket hub 适用于当前单实例部署。线上演示需要 HTTPS 和持久卷。V2.0 工程改动提交 `55ff621` 已通过 GitHub Actions 的竞态检测和容器冒烟测试。[运行记录](https://github.com/KachiNn/Kachingo/actions/runs/47838842147)
+SQLite 单连接、进程内限流以及内存 WebSocket hub 适用于当前单实例部署。线上演示需要 HTTPS 和持久卷。已发布的基线提交 `27ef9b4` 通过了 GitHub Actions 竞态检测和容器冒烟测试。最终改动合并后，以对应提交的 CI 结果为准。[基线运行记录](https://github.com/KachiNn/Kachingo/actions/runs/47839388034)
