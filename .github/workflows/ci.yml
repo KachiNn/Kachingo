@@ -18,6 +18,10 @@ jobs:
         with:
           go-version: '1.22.x'
           cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --check web/app.js
       - run: test -z "$(gofmt -l .)"
       - run: go test ./...
       - run: go vet ./...
@@ -27,7 +31,7 @@ jobs:
       - name: Smoke test Docker image
         shell: bash
         run: |
-          container=$(docker run -d -p 127.0.0.1::8080 kachingo:ci)
+          container=$(docker run -d -e COOKIE_SECURE=false -p 127.0.0.1::8080 kachingo:ci)
           cleanup() {
             status=$?
             if [ "$status" -ne 0 ]; then
@@ -39,6 +43,32 @@ jobs:
           endpoint=$(docker port "$container" 8080/tcp)
           curl --fail --silent --show-error --max-time 3 --retry 8 --retry-delay 1 --retry-connrefused "http://$endpoint/readyz"
           curl --fail --silent --show-error --max-time 3 "http://$endpoint/healthz"
+
+          base_url="http://$endpoint"
+          cookies=$(mktemp "$RUNNER_TEMP/kachingo-cookies.XXXXXXXX")
+          smoke_curl() {
+            curl --silent --show-error --max-time 5 -o /dev/null "$@"
+          }
+          smoke_curl --fail -H 'Content-Type: application/json' \
+            --data '{"email":"ci@example.test","name":"CI smoke test","password":"temporary-ci-password"}' \
+            "$base_url/api/v1/auth/register"
+          smoke_curl --fail -c "$cookies" -H "Origin: $base_url" -H 'X-Kachingo-Auth: cookie' \
+            -H 'Content-Type: application/json' \
+            --data '{"email":"ci@example.test","password":"temporary-ci-password"}' \
+            "$base_url/api/v1/auth/login"
+          smoke_curl --fail -b "$cookies" "$base_url/api/v1/me"
+
+          csrf_token=$(awk '$6 == "kachingo_csrf" { print $7 }' "$cookies")
+          test -n "$csrf_token"
+          denied=$(smoke_curl -w '%{http_code}' \
+            -X POST -b "$cookies" -H "Origin: $base_url" "$base_url/api/v1/auth/ws-ticket")
+          test "$denied" = 403
+          smoke_curl --fail -X POST -b "$cookies" -H "Origin: $base_url" \
+            -H "X-CSRF-Token: $csrf_token" "$base_url/api/v1/auth/ws-ticket"
+          smoke_curl --fail -X POST -b "$cookies" -H "Origin: $base_url" \
+            -H "X-CSRF-Token: $csrf_token" "$base_url/api/v1/auth/logout"
+          revoked=$(smoke_curl -w '%{http_code}' -b "$cookies" "$base_url/api/v1/me")
+          test "$revoked" = 401
 
   race:
     runs-on: ubuntu-latest

@@ -26,4 +26,4 @@
 
 ## 运行边界
 
-SQLite 单连接、进程内限流以及内存 WebSocket hub 适用于当前单实例部署。线上演示需要 HTTPS 和持久卷。竞态与容器冒烟检查已加入 [CI](.github/workflows/ci.yml)，当前 Windows 工作区缺少 C 编译器和 Docker，需在合适的执行环境验收本次改动。
+SQLite 单连接、进程内限流以及内存 WebSocket hub 适用于当前单实例部署。线上演示需要 HTTPS 和持久卷。V2.0 工程改动提交 `55ff621` 已通过 GitHub Actions 的竞态检测和容器冒烟测试。[运行记录](https://github.com/KachiNn/Kachingo/actions/runs/47838842147)

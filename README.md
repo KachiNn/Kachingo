@@ -39,7 +39,7 @@ V2.0 工程化改动、技术难点和验收结果见 [核心 Go 文件审查](V
 
 - 从浏览器完成注册登录、创建项目和任务、移动任务状态并发布评论。用下方快速开始即可复现。
 - Go 测试覆盖项目成员权限、看板、连接中移除成员后的广播隔离，以及 SQLite 备份恢复。可以运行 `go test -count=1 ./...` 复查。
-- 网页工作台提交的 `verify` 和 `race` 已通过，容器冒烟验证实际启动服务并请求 `/readyz` 与 `/healthz`。[GitHub Actions 运行记录](https://github.com/KachiNn/Kachingo/actions/runs/44493929404)
+- V2.0 工程改动提交 `55ff621` 的 `verify` 和 `race` 均已通过，容器冒烟测试实际启动镜像并访问服务。[GitHub Actions 运行记录](https://github.com/KachiNn/Kachingo/actions/runs/47838842147)
 
 ## 功能
 
@@ -222,7 +222,7 @@ docker compose up --build
 
 ## API 契约与 CI
 
-OpenAPI 3.1 契约位于 `openapi.yaml`。GitHub Actions 在 Go 1.22 上执行测试、`go vet` 和构建，并构建 Docker 镜像、校验 Compose 配置。CI 还会启动镜像，通过容器映射端口请求 `/readyz` 和 `/healthz`，验证 SQLite 就绪和 HTTP 服务可达。
+OpenAPI 3.1 契约位于 `openapi.yaml`。GitHub Actions 在 Go 1.22 上执行测试、`go vet` 和构建，并构建 Docker 镜像、校验 Compose 配置。CI 还会检查网页脚本语法并启动镜像，验证 SQLite 就绪、HTTP 服务可达、Cookie 登录、缺失 CSRF token 时返回 403，以及退出后旧会话失效。
 
 ## 数据与边界
 
