@@ -6,6 +6,7 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -21,6 +22,15 @@ var migrationFiles embed.FS
 
 var memoryDBSequence atomic.Uint64
 
+func sqliteFileURI(path string) string {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		absolute = filepath.Clean(path)
+	}
+	name := url.URL{Path: filepath.ToSlash(absolute)}
+	return "file:" + name.EscapedPath()
+}
+
 func openDatabase(path string) (*sql.DB, error) {
 	if path != ":memory:" {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -31,7 +41,7 @@ func openDatabase(path string) (*sql.DB, error) {
 	if path == ":memory:" {
 		dsn = fmt.Sprintf("file:kachingo-test-%d?mode=memory&cache=shared&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)", memoryDBSequence.Add(1))
 	} else {
-		dsn = "file:" + filepath.ToSlash(path) + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+		dsn = sqliteFileURI(path) + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {

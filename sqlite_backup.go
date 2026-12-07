@@ -22,14 +22,6 @@ type sqliteOnlineBackup interface {
 	NewBackup(string) (*sqlite.Backup, error)
 }
 
-func sqliteFileURI(path string) string {
-	absolute, err := filepath.Abs(path)
-	if err != nil {
-		absolute = filepath.Clean(path)
-	}
-	return "file:" + filepath.ToSlash(absolute)
-}
-
 func runOnlineBackup(ctx context.Context, source *sql.DB, targetURI string) (finalErr error) {
 	conn, err := source.Conn(ctx)
 	if err != nil {

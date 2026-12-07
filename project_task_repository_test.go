@@ -195,3 +195,40 @@ func TestBoardQueryUsesOrderingIndex(t *testing.T) {
 		t.Fatalf("board plan still sorts into temporary b-tree: %s", plan)
 	}
 }
+
+func TestStaleTaskUpdateReturnsConflictBeforeAssigneeValidation(t *testing.T) {
+	db, err := openDatabase(t.TempDir() + "/version-and-assignment.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	auth := sqliteAuthRepository{db: db}
+	owner, err := auth.CreateUser(ctx, "version-owner@example.com", "Owner", "hash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, err := auth.CreateUser(ctx, "version-member@example.com", "Member", "hash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	projects := sqliteProjectRepository{db: db}
+	project, err := projects.Create(ctx, owner.ID, "Version and assignment")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := projects.AddMember(ctx, project.ID, owner.ID, member.ID, "editor"); err != nil {
+		t.Fatal(err)
+	}
+	tasks := sqliteProjectTaskRepository{db: db}
+	task, _, err := tasks.Create(ctx, project.ID, owner.ID, "Assigned task", "", "normal", &member.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := projects.RemoveMember(ctx, project.ID, owner.ID, member.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := tasks.Update(ctx, task, task.Version, owner.ID); !errors.Is(err, errTaskVersionConflict) {
+		t.Fatalf("stale update error=%v, want version conflict", err)
+	}
+}

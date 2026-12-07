@@ -161,8 +161,12 @@ func (repo sqliteProjectTaskRepository) Update(ctx context.Context, task project
 	}
 	var previousAssignee sql.NullInt64
 	var previousStatus string
-	if err := tx.QueryRowContext(ctx, "SELECT assignee_id,status FROM project_tasks WHERE id=? AND project_id=?", task.ID, task.ProjectID).Scan(&previousAssignee, &previousStatus); err != nil {
+	var version int64
+	if err := tx.QueryRowContext(ctx, "SELECT assignee_id,status,version FROM project_tasks WHERE id=? AND project_id=?", task.ID, task.ProjectID).Scan(&previousAssignee, &previousStatus, &version); err != nil {
 		return projectTask{}, nil, err
+	}
+	if version != expectedVersion {
+		return projectTask{}, nil, errTaskVersionConflict
 	}
 	if err := ensureProjectAssignee(ctx, tx, task.ProjectID, task.AssigneeID); err != nil {
 		return projectTask{}, nil, err
@@ -176,16 +180,6 @@ func (repo sqliteProjectTaskRepository) Update(ctx context.Context, task project
 		return projectTask{}, nil, err
 	}
 	if count == 0 {
-		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
-			return projectTask{}, nil, err
-		}
-		_, getErr := repo.Get(ctx, task.ProjectID, task.ID, actorID)
-		if errors.Is(getErr, sql.ErrNoRows) {
-			return projectTask{}, nil, sql.ErrNoRows
-		}
-		if getErr != nil {
-			return projectTask{}, nil, getErr
-		}
 		return projectTask{}, nil, errTaskVersionConflict
 	}
 	if task.Status != previousStatus {

@@ -11,14 +11,17 @@ import (
 
 func TestSQLiteBackupAndRestore(t *testing.T) {
 	dir := t.TempDir()
-	databasePath := filepath.Join(dir, "source.db")
-	backupPath := filepath.Join(dir, "backups", "source.db")
-	restoredPath := filepath.Join(dir, "restored", "source.db")
+	databasePath := filepath.Join(dir, "source %23 #.db")
+	backupPath := filepath.Join(dir, "backups", "backup %23 #.db")
+	restoredPath := filepath.Join(dir, "restored", "restored %23 #.db")
 	db, err := openDatabase(databasePath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	if _, err := os.Stat(databasePath); err != nil {
+		t.Fatalf("database was not created at the requested path: %v", err)
+	}
 	if _, err := db.Exec("INSERT INTO users(email,name,password_hash) VALUES('backup@example.com','Backup User','hash')"); err != nil {
 		t.Fatal(err)
 	}
